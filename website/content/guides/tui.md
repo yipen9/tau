@@ -37,9 +37,10 @@ block while streaming and saving the reply, rather than splitting sentences at
 channel switches. Previously saved replies retain their original block layout.
 
 Clicking anywhere in the window returns focus to the prompt, so you can scroll
-the transcript and keep typing without tabbing back. Right-clicking anywhere in
-the window pastes text from your clipboard into the active input (or the prompt)
-at the current cursor position, replacing any active selection.
+the transcript and keep typing without tabbing back. Right-clicking while text
+is selected (in the transcript or an input field) copies the selection to your
+clipboard without pasting; right-clicking with no selection pastes from your
+clipboard into the active input (or the prompt).
 
 If a provider request fails after retries, Tau shows the failure as an explicit
 error block in the transcript, using the provider's own error message (for

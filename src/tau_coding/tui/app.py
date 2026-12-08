@@ -44,6 +44,7 @@ from textual.widgets import (
     Static,
     TextArea,
 )
+from textual.widgets.text_area import Selection as TextAreaSelection
 from textual.worker import Worker
 
 from tau_agent.events import (
@@ -162,7 +163,7 @@ from tau_coding.tui.autocomplete import (
     CompletionState,
     build_completion_state,
 )
-from tau_coding.tui.clipboard import read_system_clipboard
+from tau_coding.tui.clipboard import read_system_clipboard, write_system_clipboard
 from tau_coding.tui.config import (
     TAU_DARK_THEME,
     TuiKeybindings,
@@ -750,12 +751,12 @@ class PromptInput(TextArea):
         self.action_completion_previous()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
-        """Keep cursor and selection intact when right-clicking to paste."""
+        """Keep cursor and selection intact on right-click for copy or paste."""
         if event.button == 3:
             event.prevent_default()
 
     def on_click(self, event: events.Click) -> None:
-        """Prevent double-right-click from selecting all before bubbling to paste."""
+        """Prevent double-right-click from selecting all before bubbling."""
         if event.button == 3:
             event.prevent_default()
 
@@ -3777,6 +3778,15 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
 RESERVED_EXTENSION_INTERCEPTOR_KEYS: frozenset[str] = frozenset({"ctrl+c", "ctrl+d"})
 
 
+@dataclass(frozen=True, slots=True)
+class _RightClickSnapshot:
+    """Selection and focused-input state captured at right-click mouse-down."""
+
+    selected_text: str | None
+    selection_widget: TextArea | Input | None
+    focused_input: TextArea | Input | None
+
+
 def _collect_garbage_while_idle() -> None:
     """Run a full collection and freeze the survivors.
 
@@ -4724,7 +4734,8 @@ class TauTuiApp(App[None]):
         )
         self._app_has_focus = True
         self._active_notification_keys: set[tuple[str, str]] = set()
-        self._supports_pyperclip: bool | None = None
+        self._focused_input: TextArea | Input | None = None
+        self._right_click_snapshot: _RightClickSnapshot | None = None
         self._terminal_session_title: str | None = None
         self._sync_session_title()
 
@@ -4759,19 +4770,8 @@ class TauTuiApp(App[None]):
                 self.screen.clear_selection()
 
     def copy_to_clipboard(self, text: str) -> None:
-        """Copy text using pyperclip when available, then Textual's fallback."""
-        if self._supports_pyperclip is None:
-            try:
-                import pyperclip  # type: ignore[import-untyped]
-            except ImportError:
-                self._supports_pyperclip = False
-            else:
-                self._supports_pyperclip = True
-        if self._supports_pyperclip:
-            import pyperclip
-
-            with suppress(Exception):
-                pyperclip.copy(text)
+        """Copy text to the OS clipboard, then Textual's local/OSC-52 fallback."""
+        write_system_clipboard(text)
         super().copy_to_clipboard(text)
 
     def read_clipboard(self) -> str:
@@ -4973,6 +4973,10 @@ class TauTuiApp(App[None]):
         :data:`RESERVED_EXTENSION_INTERCEPTOR_KEYS` are skipped entirely, so
         they always reach normal dispatch even behind a misbehaving interceptor.
         """
+        if isinstance(event, events.MouseDown) and not event.is_forwarded:
+            self._right_click_snapshot = (
+                self._capture_right_click_snapshot() if event.button == 3 else None
+            )
         if (
             isinstance(event, events.Key)
             and not event.is_forwarded
@@ -5061,10 +5065,61 @@ class TauTuiApp(App[None]):
             )
         )
 
-    def on_click(self, event: events.Click) -> None:
-        """Paste on right-click anywhere in the window; otherwise focus prompt."""
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        """Remember the currently active writable input while it is focused."""
+        if _is_writable_input(event.widget):
+            self._focused_input = cast(TextArea | Input, event.widget)
+
+    def on_descendant_blur(self, event: events.DescendantBlur) -> None:
+        """Clear the remembered active input once focus leaves it."""
+        if event.widget is self._focused_input:
+            self._focused_input = None
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Capture right-click selection/focus state even when App.on_event is bypassed."""
         if event.button == 3:
-            self._handle_right_click_paste(event)
+            if self._right_click_snapshot is None:
+                self._right_click_snapshot = self._capture_right_click_snapshot()
+        else:
+            self._right_click_snapshot = None
+
+    def _capture_right_click_snapshot(self) -> _RightClickSnapshot:
+        """Snapshot active selection and blinking input before MouseUp clears them."""
+        focused = self.focused
+        focused_input: TextArea | Input | None = None
+        if _is_writable_input(focused):
+            focused_input = cast(TextArea | Input, focused)
+        elif (
+            self._focused_input is not None
+            and self._focused_input.is_attached
+            and self._focused_input.screen is self.screen
+            and _is_writable_input(self._focused_input)
+        ):
+            focused_input = self._focused_input
+
+        selected_text: str | None = None
+        selection_widget: TextArea | Input | None = None
+        if isinstance(focused, (TextArea, Input)) and focused.selected_text:
+            selected_text = focused.selected_text
+            selection_widget = focused
+        elif focused_input is not None and focused_input.selected_text:
+            selected_text = focused_input.selected_text
+            selection_widget = focused_input
+        elif self.screen_stack:
+            screen_selection = self.screen.get_selected_text()
+            if screen_selection:
+                selected_text = screen_selection
+
+        return _RightClickSnapshot(
+            selected_text=selected_text,
+            selection_widget=selection_widget,
+            focused_input=focused_input,
+        )
+
+    def on_click(self, event: events.Click) -> None:
+        """Handle right-click copy/paste; on left click return focus to prompt."""
+        if event.button == 3:
+            self._handle_right_click(event)
             return
         if event.button != 1:
             return
@@ -5098,8 +5153,33 @@ class TauTuiApp(App[None]):
             return cast(TextArea | Input, candidates[0])
         return None
 
-    def _handle_right_click_paste(self, event: events.Click) -> None:
-        """Paste clipboard text into the resolved writable input widget."""
+    def _handle_right_click(self, event: events.Click) -> None:
+        """Copy selected text on right-click, or paste when no text is selected."""
+        snapshot = self._right_click_snapshot
+        self._right_click_snapshot = None
+
+        if snapshot is not None and snapshot.selected_text:
+            event.stop()
+            self.copy_to_clipboard(snapshot.selected_text)
+            if isinstance(snapshot.selection_widget, TextArea):
+                snapshot.selection_widget.selection = TextAreaSelection.cursor(
+                    snapshot.selection_widget.selection.end
+                )
+            elif isinstance(snapshot.selection_widget, Input):
+                snapshot.selection_widget.cursor_position = snapshot.selection_widget.selection.end
+            else:
+                with suppress(Exception):
+                    self.screen.clear_selection()
+            if (
+                snapshot.focused_input is not None
+                and snapshot.focused_input.is_attached
+                and snapshot.focused_input.screen is self.screen
+                and self.focused is not snapshot.focused_input
+            ):
+                self.screen.set_focus(snapshot.focused_input, scroll_visible=False)
+            self._notify("Copied selection to clipboard.")
+            return
+
         target = self._resolve_right_click_paste_target(event.widget)
         if target is None:
             return
