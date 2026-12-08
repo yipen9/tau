@@ -3783,6 +3783,7 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
 #: here to the pre-dispatch interceptor rather than a registerShortcut API.
 RESERVED_EXTENSION_INTERCEPTOR_KEYS: frozenset[str] = frozenset({"ctrl+c", "ctrl+d"})
 QUIT_DRAIN_TIMEOUT_SECONDS = 2.0
+COPY_NOTIFICATION_TIMEOUT_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -5186,7 +5187,10 @@ class TauTuiApp(App[None]):
                 and self.focused is not snapshot.focused_input
             ):
                 self.screen.set_focus(snapshot.focused_input, scroll_visible=False)
-            self._notify("Copied selection to clipboard.")
+            self._notify(
+                "Copied selection to clipboard.",
+                timeout=COPY_NOTIFICATION_TIMEOUT_SECONDS,
+            )
             return
 
         target = self._resolve_right_click_paste_target(event.widget)
@@ -5216,7 +5220,10 @@ class TauTuiApp(App[None]):
         selection = active_screen.get_selected_text()
         if selection:
             self.copy_to_clipboard(selection)
-            self._notify("Copied selection to clipboard.")
+            self._notify(
+                "Copied selection to clipboard.",
+                timeout=COPY_NOTIFICATION_TIMEOUT_SECONDS,
+            )
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Update prompt autocomplete when the prompt text changes."""
@@ -7945,17 +7952,19 @@ class TauTuiApp(App[None]):
         message: str,
         *,
         severity: Literal["information", "warning", "error"] = "information",
+        timeout: float | None = None,
     ) -> None:
+        effective_timeout = self.NOTIFICATION_TIMEOUT if timeout is None else timeout
         key = (message, severity)
         if key in self._active_notification_keys:
             return
         self._active_notification_keys.add(key)
         self.set_timer(
-            self.NOTIFICATION_TIMEOUT,
+            effective_timeout,
             lambda: self._active_notification_keys.discard(key),
             name=f"notification-dedupe-{hash(key)}",
         )
-        self.notify(message, severity=severity, markup=False)
+        self.notify(message, severity=severity, timeout=effective_timeout, markup=False)
 
     def _refresh(self) -> None:
         theme = self.tui_settings.resolved_theme

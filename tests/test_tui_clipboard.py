@@ -17,6 +17,7 @@ from textual.widgets import Input, TextArea
 from tau_agent import UserMessage
 from tau_coding.tui import clipboard as clipboard_module
 from tau_coding.tui.app import (
+    COPY_NOTIFICATION_TIMEOUT_SECONDS,
     PASTE_DISPLAY_THRESHOLD,
     ExtensionConfirmScreen,
     ExtensionInputScreen,
@@ -504,9 +505,15 @@ class TestRightClickPaste:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         copied: list[str] = []
+        notifications: list[tuple[str, float | None]] = []
         monkeypatch.setattr("tau_coding.tui.app.read_system_clipboard", lambda: "SHOULD NOT PASTE")
         app = TauTuiApp(FakeSession())
         monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            app,
+            "notify",
+            lambda message, **kwargs: notifications.append((str(message), kwargs.get("timeout"))),
+        )
 
         async with app.run_test(size=(100, 30)) as pilot:
             prompt = app.query_one("#prompt", PromptInput)
@@ -519,6 +526,8 @@ class TestRightClickPaste:
             assert copied == ["world"]
             assert prompt.text == "hello world"
             assert prompt.selected_text == ""
+            assert COPY_NOTIFICATION_TIMEOUT_SECONDS == 1.0
+            assert notifications == [("Copied selection to clipboard.", 1.0)]
 
     @pytest.mark.anyio
     async def test_right_click_transcript_selection_copies_without_pasting(
