@@ -684,6 +684,15 @@ class PromptInput(TextArea):
         """Toggle app-level thinking-token display."""
         self._completion_target().action_toggle_thinking()
 
+    def clear_text(self) -> bool:
+        """Clear the prompt text and pending paste state; return whether text was cleared."""
+        if not self.text:
+            return False
+        self.text = ""
+        self.move_cursor((0, 0))
+        self._clear_pending_paste()
+        return True
+
     async def action_clear_prompt(self) -> None:
         """Copy any selection, clear the current prompt, or quit on Ctrl+C when empty."""
         if self.selected_text:
@@ -695,10 +704,7 @@ class PromptInput(TextArea):
             if screen_selection:
                 self.app.copy_to_clipboard(screen_selection)
                 return
-        if self.text:
-            self.text = ""
-            self.move_cursor((0, 0))
-            self._clear_pending_paste()
+        if self.clear_text():
             return
         if self.is_attached and self.tui_keybindings.copy_message == "ctrl+c":
             await self.action_quit()
@@ -3776,6 +3782,7 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
 #: ``RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS`` (runner.ts:69), applied
 #: here to the pre-dispatch interceptor rather than a registerShortcut API.
 RESERVED_EXTENSION_INTERCEPTOR_KEYS: frozenset[str] = frozenset({"ctrl+c", "ctrl+d"})
+QUIT_DRAIN_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -4736,6 +4743,8 @@ class TauTuiApp(App[None]):
         self._active_notification_keys: set[tuple[str, str]] = set()
         self._focused_input: TextArea | Input | None = None
         self._right_click_snapshot: _RightClickSnapshot | None = None
+        self._quitting = False
+        self._quit_task: asyncio.Task[None] | None = None
         self._terminal_session_title: str | None = None
         self._sync_session_title()
 
@@ -4786,10 +4795,7 @@ class TauTuiApp(App[None]):
         if len(self.screen_stack) <= 1:
             with suppress(NoMatches):
                 prompt = self.screen.query_one("#prompt", PromptInput)
-                if prompt.text:
-                    prompt.text = ""
-                    prompt.move_cursor((0, 0))
-                    prompt._clear_pending_paste()
+                if prompt.clear_text():
                     return
         await self.action_quit()
 
@@ -4992,6 +4998,9 @@ class TauTuiApp(App[None]):
 
     def on_unmount(self) -> None:
         """Stop activity animations and drop extension widgets on teardown."""
+        if self._quit_task is not None and not self._quit_task.done():
+            self._quit_task.cancel()
+            self._quit_task = None
         if self._activity_timer is not None:
             self._activity_timer.stop()
             self._activity_timer = None
@@ -5417,7 +5426,7 @@ class TauTuiApp(App[None]):
                     self._show_command_message(text, command.message)
             self._refresh()
             if command.exit_requested:
-                self.exit()
+                await self.action_quit()
             return
 
         if self._pending_prompt_run_id is not None:
@@ -6690,6 +6699,72 @@ class TauTuiApp(App[None]):
             self._refresh_chrome()
             return
         self._refresh_chrome()
+
+    async def action_quit(self) -> None:
+        """Cancel active work and drain workers briefly before exiting; re-pressing force-exits."""
+        if self._quitting:
+            if self._quit_task is not None and not self._quit_task.done():
+                self._quit_task.cancel()
+            self.exit()
+            return
+
+        active_workers: list[Worker[None]] = []
+        for worker in (self._compaction_worker, self._prompt_worker):
+            if worker is not None and not worker.is_finished:
+                active_workers.append(worker)
+
+        is_session_running = bool(getattr(self.session, "is_running", False))
+        has_active_work = (
+            bool(active_workers) or self.state.running or self._compacting or is_session_running
+        )
+        self._quitting = True
+
+        if has_active_work:
+            compaction_worker = self._compaction_worker
+            if compaction_worker is not None and not compaction_worker.is_cancelled:
+                compaction_worker.cancel()
+            self._compaction_run_id += 1
+            self._compaction_worker = None
+            self._compacting = False
+
+            self._prompt_run_id += 1
+            cancel = getattr(self.session, "cancel", None)
+            if callable(cancel):
+                cancel()
+            prompt_worker = self._prompt_worker
+            if prompt_worker is not None and not prompt_worker.is_cancelled:
+                prompt_worker.cancel()
+            self._prompt_worker = None
+            self.state.running = False
+
+        if not active_workers:
+            self.exit()
+            return
+
+        self._quit_task = asyncio.create_task(
+            self._drain_and_exit(tuple(active_workers)),
+            name="tau-tui-graceful-quit",
+        )
+
+    async def _drain_and_exit(self, workers: Sequence[Worker[None]]) -> None:
+        """Wait briefly for cancelled workers to finish cleanup, then exit the app."""
+        # Await the underlying asyncio.Task directly via asyncio.wait rather than
+        # asyncio.wait_for(worker.wait()): wait_for blocks until cancellation finishes,
+        # which hangs if a worker catches CancelledError during shutdown.
+        tasks = [
+            task
+            for worker in workers
+            if isinstance((task := getattr(worker, "_task", None)), asyncio.Task)
+        ]
+        try:
+            if tasks:
+                await asyncio.wait(tasks, timeout=QUIT_DRAIN_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            return
+        finally:
+            self._quit_task = None
+        if not self._exit:
+            self.exit()
 
     def action_cancel(self) -> None:
         """Cancel the active compaction or agent turn."""

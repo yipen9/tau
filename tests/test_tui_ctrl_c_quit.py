@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+
 import pytest
 from textual import events
 from textual.selection import SELECT_ALL, Selection
 from textual.widgets import Input
 
-from tau_agent import UserMessage
+from tau_agent import AgentStartEvent, UserMessage
 from tau_coding.tui.app import (
     PASTE_DISPLAY_THRESHOLD,
+    QUIT_DRAIN_TIMEOUT_SECONDS,
     ExtensionInputScreen,
     PromptInput,
     TauTuiApp,
@@ -202,3 +207,160 @@ async def test_greedy_extension_interceptor_cannot_block_ctrl_c_quit() -> None:
 
         assert app._exit is True
         assert "ctrl+c" not in seen
+
+
+class _GracefulPromptSession(FakeSession):
+    def __init__(self, *, swallow_cancel: bool = False) -> None:
+        super().__init__()
+        self.swallow_cancel = swallow_cancel
+        self.started = asyncio.Event()
+        self.cleanup_started = asyncio.Event()
+        self.allow_cleanup_finish = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+        self.release_stubborn = asyncio.Event()
+        self.exit_seen_during_cleanup: bool | None = None
+        self.app_ref: TauTuiApp | None = None
+
+    async def prompt(
+        self,
+        text: str,
+        *,
+        streaming_behavior: str | None = None,
+        source: str = "interactive",
+        custom_type: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> AsyncIterator[Any]:
+        del streaming_behavior, source, custom_type, details
+        self.prompt_texts.append(text)
+        yield AgentStartEvent()
+        self.started.set()
+        try:
+            if self.swallow_cancel:
+                while not self.release_stubborn.is_set():
+                    try:
+                        await self.release_stubborn.wait()
+                    except asyncio.CancelledError:
+                        continue
+            else:
+                await asyncio.Event().wait()
+        finally:
+            self.cleanup_started.set()
+            if not self.swallow_cancel:
+                await self.allow_cleanup_finish.wait()
+            if self.app_ref is not None:
+                self.exit_seen_during_cleanup = self.app_ref._exit
+            self.cleanup_finished.set()
+
+
+class _CompactingSession(FakeSession):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+
+    async def compact(self, summary: str) -> str:
+        self.compact_summaries.append(summary)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            self.cleanup_finished.set()
+        return "Compacted."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("quit_key", ["ctrl+c", "ctrl+d"])
+async def test_quit_cancels_and_drains_active_prompt_worker(quit_key: str) -> None:
+    session = _GracefulPromptSession()
+    app = TauTuiApp(session)
+    session.app_ref = app
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.text = "long task"
+        await pilot.press("enter")
+        await asyncio.wait_for(session.started.wait(), timeout=2.0)
+
+        await pilot.press(quit_key)
+        await asyncio.wait_for(session.cleanup_started.wait(), timeout=2.0)
+
+        assert session.cancel_count == 1
+        assert app._exit is False
+
+        session.allow_cleanup_finish.set()
+        await asyncio.wait_for(session.cleanup_finished.wait(), timeout=2.0)
+        await pilot.pause()
+
+        assert session.exit_seen_during_cleanup is False
+        assert app._exit is True
+
+
+@pytest.mark.anyio
+async def test_quit_cancels_and_drains_active_compaction_worker() -> None:
+    session = _CompactingSession()
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.text = "/compact"
+        await pilot.press("enter")
+        await asyncio.wait_for(session.started.wait(), timeout=2.0)
+
+        await pilot.press("ctrl+c")
+        await asyncio.wait_for(session.cleanup_finished.wait(), timeout=2.0)
+        await pilot.pause()
+
+        assert app._exit is True
+
+
+@pytest.mark.anyio
+async def test_second_quit_press_force_exits_while_draining_stubborn_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tau_coding.tui.app.QUIT_DRAIN_TIMEOUT_SECONDS", 10.0)
+    session = _GracefulPromptSession(swallow_cancel=True)
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.text = "stubborn task"
+        await pilot.press("enter")
+        await asyncio.wait_for(session.started.wait(), timeout=2.0)
+
+        # First press starts draining; stubborn worker keeps app open.
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert session.cancel_count == 1
+        assert app._quitting is True
+        assert app._exit is False
+
+        # Second press forces immediate exit without waiting for timeout.
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app._exit is True
+        session.release_stubborn.set()
+
+
+@pytest.mark.anyio
+async def test_quit_drain_timeout_exits_even_if_worker_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert QUIT_DRAIN_TIMEOUT_SECONDS > 0
+    monkeypatch.setattr("tau_coding.tui.app.QUIT_DRAIN_TIMEOUT_SECONDS", 0.05)
+    session = _GracefulPromptSession(swallow_cancel=True)
+    app = TauTuiApp(session)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.text = "hanging task"
+        await pilot.press("enter")
+        await asyncio.wait_for(session.started.wait(), timeout=2.0)
+
+        await pilot.press("ctrl+d")
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+
+        assert session.cancel_count == 1
+        assert app._exit is True
+        session.release_stubborn.set()
