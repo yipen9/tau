@@ -1,0 +1,531 @@
+"""Tests for system clipboard reading and TUI right-click paste."""
+
+from __future__ import annotations
+
+import builtins
+import ctypes
+import subprocess
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from textual.screen import ModalScreen
+from textual.selection import Selection
+from textual.widgets import Input, TextArea
+
+from tau_coding.tui import clipboard as clipboard_module
+from tau_coding.tui.app import (
+    PASTE_DISPLAY_THRESHOLD,
+    ExtensionConfirmScreen,
+    ExtensionInputScreen,
+    PromptInput,
+    TauTuiApp,
+)
+from tau_coding.tui.config import TAU_DARK_THEME
+from test_tui_app import FakeSession
+
+
+def _block_pyperclip(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "pyperclip":
+            raise ImportError("no pyperclip")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+class TestReadSystemClipboard:
+    def test_macos_pbpaste_normalizes_line_endings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: "/usr/bin/pbpaste" if name == "pbpaste" else None,
+        )
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="one\r\ntwo\rthree\n")
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", fake_run)
+
+        assert clipboard_module.read_system_clipboard() == "one\ntwo\nthree\n"
+        assert calls == [["pbpaste"]]
+
+    def test_wayland_uses_wl_paste(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: "/usr/bin/wl-paste" if name == "wl-paste" else None,
+        )
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="wayland text")
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", fake_run)
+
+        assert clipboard_module.read_system_clipboard() == "wayland text"
+        assert calls == [["wl-paste", "--no-newline"]]
+
+    def test_x11_uses_xclip_and_falls_back_to_xsel(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: f"/usr/bin/{name}" if name in {"xclip", "xsel"} else None,
+        )
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            calls.append(cmd)
+            if cmd[0] == "xclip":
+                return SimpleNamespace(returncode=1, stdout="")
+            return SimpleNamespace(returncode=0, stdout="from xsel")
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", fake_run)
+
+        assert clipboard_module.read_system_clipboard() == "from xsel"
+        assert calls == [
+            ["xclip", "-o", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--output"],
+        ]
+
+    def test_wsl_uses_powershell_get_clipboard(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: "/mnt/c/powershell.exe" if name == "powershell.exe" else None,
+        )
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="wsl\r\nclipboard")
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", fake_run)
+
+        assert clipboard_module.read_system_clipboard() == "wsl\nclipboard"
+        assert len(calls) == 1
+        assert calls[0][:3] == ["powershell.exe", "-NoProfile", "-NonInteractive"]
+
+    def test_falls_back_to_pyperclip_when_command_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: "/usr/bin/pbpaste" if name == "pbpaste" else None,
+        )
+
+        def fail_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            raise subprocess.TimeoutExpired(cmd, 1.0)
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", fail_run)
+        monkeypatch.setitem(
+            sys.modules,
+            "pyperclip",
+            SimpleNamespace(paste=lambda: "from\r\npyperclip"),
+        )
+
+        assert clipboard_module.read_system_clipboard() == "from\npyperclip"
+
+    def test_returns_none_on_oserror_or_missing_backends(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setattr(
+            clipboard_module.shutil,
+            "which",
+            lambda name: "/usr/bin/xclip" if name == "xclip" else None,
+        )
+
+        def raise_oserror(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            raise OSError("missing binary")
+
+        monkeypatch.setattr(clipboard_module.subprocess, "run", raise_oserror)
+        _block_pyperclip(monkeypatch)
+
+        assert clipboard_module.read_system_clipboard() is None
+
+    def test_win32_reader_reads_and_normalizes_text(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        closed = False
+        unlocked = False
+
+        class FakeUser32:
+            OpenClipboard = SimpleNamespace(argtypes=None, restype=None)
+            CloseClipboard = SimpleNamespace(argtypes=None, restype=None)
+            IsClipboardFormatAvailable = SimpleNamespace(argtypes=None, restype=None)
+            GetClipboardData = SimpleNamespace(argtypes=None, restype=None)
+
+        class FakeKernel32:
+            GlobalLock = SimpleNamespace(argtypes=None, restype=None)
+            GlobalUnlock = SimpleNamespace(argtypes=None, restype=None)
+
+        def open_clipboard(_hwnd: Any) -> bool:
+            return True
+
+        def close_clipboard() -> bool:
+            nonlocal closed
+            closed = True
+            return True
+
+        def global_unlock(_handle: Any) -> bool:
+            nonlocal unlocked
+            unlocked = True
+            return True
+
+        FakeUser32.OpenClipboard = open_clipboard  # type: ignore[assignment]
+        FakeUser32.CloseClipboard = close_clipboard  # type: ignore[assignment]
+        FakeUser32.IsClipboardFormatAvailable = lambda fmt: fmt == 13  # type: ignore[assignment]
+        FakeUser32.GetClipboardData = lambda _fmt: 42  # type: ignore[assignment]
+        FakeKernel32.GlobalLock = lambda _handle: 99  # type: ignore[assignment]
+        FakeKernel32.GlobalUnlock = global_unlock  # type: ignore[assignment]
+
+        fake_wintypes = SimpleNamespace(
+            HWND=ctypes.c_void_p,
+            BOOL=ctypes.c_int,
+            UINT=ctypes.c_uint,
+            HANDLE=ctypes.c_void_p,
+            HGLOBAL=ctypes.c_void_p,
+        )
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(ctypes, "wintypes", fake_wintypes, raising=False)
+        monkeypatch.setattr(
+            ctypes,
+            "WinDLL",
+            lambda name, **kwargs: FakeUser32 if name == "user32" else FakeKernel32,
+            raising=False,
+        )
+        monkeypatch.setattr(ctypes, "set_last_error", lambda _err: None, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+        monkeypatch.setattr(ctypes, "wstring_at", lambda _ptr: "hello\r\nwin32", raising=False)
+
+        assert clipboard_module.read_system_clipboard() == "hello\nwin32"
+        assert unlocked is True
+        assert closed is True
+
+    def test_win32_reader_distinguishes_empty_from_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        closed_count = 0
+
+        class FakeUser32:
+            OpenClipboard = SimpleNamespace(argtypes=None, restype=None)
+            CloseClipboard = SimpleNamespace(argtypes=None, restype=None)
+            IsClipboardFormatAvailable = SimpleNamespace(argtypes=None, restype=None)
+            GetClipboardData = SimpleNamespace(argtypes=None, restype=None)
+
+        class FakeKernel32:
+            GlobalLock = SimpleNamespace(argtypes=None, restype=None)
+            GlobalUnlock = SimpleNamespace(argtypes=None, restype=None)
+
+        def close_clipboard() -> bool:
+            nonlocal closed_count
+            closed_count += 1
+            return True
+
+        FakeUser32.OpenClipboard = lambda _hwnd: True  # type: ignore[assignment]
+        FakeUser32.CloseClipboard = close_clipboard  # type: ignore[assignment]
+        FakeUser32.IsClipboardFormatAvailable = lambda _fmt: False  # type: ignore[assignment]
+        FakeUser32.GetClipboardData = lambda _fmt: 0  # type: ignore[assignment]
+        FakeKernel32.GlobalLock = lambda _handle: 0  # type: ignore[assignment]
+        FakeKernel32.GlobalUnlock = lambda _handle: True  # type: ignore[assignment]
+
+        fake_wintypes = SimpleNamespace(
+            HWND=ctypes.c_void_p,
+            BOOL=ctypes.c_int,
+            UINT=ctypes.c_uint,
+            HANDLE=ctypes.c_void_p,
+            HGLOBAL=ctypes.c_void_p,
+        )
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(ctypes, "wintypes", fake_wintypes, raising=False)
+        monkeypatch.setattr(
+            ctypes,
+            "WinDLL",
+            lambda name, **kwargs: FakeUser32 if name == "user32" else FakeKernel32,
+            raising=False,
+        )
+        monkeypatch.setattr(ctypes, "set_last_error", lambda _err: None, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+        _block_pyperclip(monkeypatch)
+
+        # No CF_UNICODETEXT format available -> empty clipboard, not backend error.
+        assert clipboard_module.read_system_clipboard() == ""
+
+        # CF_UNICODETEXT available, GetClipboardData fails with Win32 error -> None.
+        FakeUser32.IsClipboardFormatAvailable = lambda _fmt: True  # type: ignore[assignment]
+        assert clipboard_module.read_system_clipboard() is None
+        assert closed_count == 2
+
+
+class _ReadOnlyModal(ModalScreen[None]):
+    def compose(self) -> Any:
+        yield TextArea("locked text", read_only=True, id="readonly-area")
+        yield Input("disabled text", disabled=True, id="disabled-input")
+
+
+class TestRightClickPaste:
+    @pytest.mark.anyio
+    async def test_right_click_prompt_pastes_at_cursor_without_moving_cursor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: " world",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "hello"
+            prompt.cursor_position = len("hello")
+
+            # Click near the left edge over "h" — cursor must stay at the end.
+            await pilot.click("#prompt", offset=(1, 1), button=3)
+            await pilot.pause()
+
+            assert prompt.text == "hello world"
+
+    @pytest.mark.anyio
+    async def test_right_click_prompt_replaces_active_selection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "Tau",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "hello world"
+            prompt.selection = Selection((0, 6), (0, 11))
+
+            await pilot.click("#prompt", offset=(2, 1), button=3)
+            await pilot.pause()
+
+            assert prompt.text == "hello Tau"
+
+    @pytest.mark.anyio
+    async def test_right_click_unfocused_prompt_focuses_and_pastes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "focused paste",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            app.set_focus(None)
+            await pilot.pause()
+            assert app.focused is None
+
+            await pilot.click("#prompt", offset=(2, 1), button=3)
+            await pilot.pause()
+
+            assert app.focused is prompt
+            assert prompt.text == "focused paste"
+
+    @pytest.mark.anyio
+    async def test_right_click_large_paste_creates_placeholder_and_expands(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        large_text = "x" * (PASTE_DISPLAY_THRESHOLD + 5)
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: large_text,
+        )
+        session = FakeSession()
+        app = TauTuiApp(session)
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+
+            await pilot.click("#prompt", offset=(2, 1), button=3)
+            await pilot.pause()
+
+            assert prompt.text.startswith("[Pasted content #1:")
+            await pilot.press("enter")
+            await pilot.pause()
+
+        assert session.prompt_texts == [large_text]
+
+    @pytest.mark.anyio
+    async def test_right_click_falls_back_to_local_clipboard_only_when_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            app._clipboard = "local fallback"
+
+            # OS clipboard queried and genuinely empty -> must not paste stale local clipboard.
+            monkeypatch.setattr("tau_coding.tui.app.read_system_clipboard", lambda: "")
+            await pilot.click("#prompt", offset=(2, 1), button=3)
+            await pilot.pause()
+            assert prompt.text == ""
+
+            # OS clipboard unavailable -> falls back to local clipboard.
+            monkeypatch.setattr("tau_coding.tui.app.read_system_clipboard", lambda: None)
+            await pilot.click("#prompt", offset=(2, 1), button=3)
+            await pilot.pause()
+            assert prompt.text == "local fallback"
+
+    @pytest.mark.anyio
+    async def test_right_click_modal_input_pastes_first_line(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "secret-token\nignored-second-line",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            screen = ExtensionInputScreen("API Key", theme=TAU_DARK_THEME)
+            app.push_screen(screen)
+            await pilot.pause()
+
+            await pilot.click("#extension-input-field", offset=(2, 1), button=3)
+            await pilot.pause()
+
+            field = screen.query_one("#extension-input-field", Input)
+            assert field.value == "secret-token"
+
+    @pytest.mark.anyio
+    async def test_right_click_ignores_readonly_and_disabled_inputs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "should not paste",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            modal = _ReadOnlyModal()
+            app.push_screen(modal)
+            await pilot.pause()
+
+            await pilot.click("#readonly-area", offset=(2, 1), button=3)
+            await pilot.click("#disabled-input", offset=(2, 1), button=3)
+            await pilot.pause()
+
+            assert modal.query_one("#readonly-area", TextArea).text == "locked text"
+            assert modal.query_one("#disabled-input", Input).value == "disabled text"
+
+    @pytest.mark.anyio
+    async def test_right_click_transcript_focuses_prompt_and_pastes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "from transcript",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "hi "
+            prompt.cursor_position = len(prompt.text)
+            app.set_focus(None)
+            await pilot.pause()
+
+            await pilot.click("#transcript", offset=(2, 2), button=3)
+            await pilot.pause()
+
+            assert app.focused is prompt
+            assert prompt.text == "hi from transcript"
+
+    @pytest.mark.anyio
+    async def test_right_click_modal_non_input_pastes_into_modal_input(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "modal-paste",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            screen = ExtensionInputScreen("API Key", theme=TAU_DARK_THEME)
+            app.push_screen(screen)
+            await pilot.pause()
+            app.set_focus(None)
+            await pilot.pause()
+
+            await pilot.click("#extension-input-title", offset=(2, 0), button=3)
+            await pilot.pause()
+
+            field = screen.query_one("#extension-input-field", Input)
+            assert app.focused is field
+            assert field.value == "modal-paste"
+
+    @pytest.mark.anyio
+    async def test_right_click_modal_without_inputs_does_not_leak_to_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "should-not-leak",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            screen = ExtensionConfirmScreen("Confirm", "Proceed?", theme=TAU_DARK_THEME)
+            app.push_screen(screen)
+            await pilot.pause()
+
+            await pilot.click("#extension-confirm-title", offset=(2, 0), button=3)
+            await pilot.pause()
+
+            assert app.query_one("#prompt", PromptInput).text == ""
+
+    @pytest.mark.anyio
+    async def test_double_right_click_pastes_twice_without_selecting_all(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "ab",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "start "
+            prompt.cursor_position = len(prompt.text)
+
+            await pilot.click("#prompt", offset=(1, 1), button=3, times=2)
+            await pilot.pause()
+
+            assert prompt.text == "start abab"
+            assert prompt.selected_text == ""

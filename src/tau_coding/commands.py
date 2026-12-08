@@ -541,7 +541,7 @@ def _hotkeys_command(context: CommandContext) -> CommandResult:
         "- Shift+Tab: cycle thinking mode",
         "- Ctrl+T: toggle thinking tokens",
         "- Ctrl+O: collapse or expand tool output",
-        "- Ctrl+C: clear prompt input",
+        "- Ctrl+C: copy selection, clear prompt input, or quit when empty",
         "- Ctrl+D: quit",
     ]
     return CommandResult(handled=True, message="\n".join(lines))

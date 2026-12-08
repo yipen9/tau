@@ -43,7 +43,7 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 | Key | Action |
 | --- | --- |
 | `Ctrl+O` | Toggle exact tool commands and full output (vs. compact previews) |
-| `Ctrl+C` | Clear the prompt input |
+| `Ctrl+C` | Copy selection, clear the prompt input, or quit when empty |
 | `Ctrl+D` | Quit |
 
 > [!NOTE] Remapping

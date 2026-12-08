@@ -162,6 +162,7 @@ from tau_coding.tui.autocomplete import (
     CompletionState,
     build_completion_state,
 )
+from tau_coding.tui.clipboard import read_system_clipboard
 from tau_coding.tui.config import (
     TAU_DARK_THEME,
     TuiKeybindings,
@@ -682,14 +683,24 @@ class PromptInput(TextArea):
         """Toggle app-level thinking-token display."""
         self._completion_target().action_toggle_thinking()
 
-    def action_clear_prompt(self) -> None:
-        """Clear the current prompt."""
+    async def action_clear_prompt(self) -> None:
+        """Copy any selection, clear the current prompt, or quit on Ctrl+C when empty."""
         if self.selected_text:
+            if self.is_attached:
+                self.action_copy()
             return
+        if self.is_attached:
+            screen_selection = self.screen.get_selected_text()
+            if screen_selection:
+                self.app.copy_to_clipboard(screen_selection)
+                return
         if self.text:
             self.text = ""
             self.move_cursor((0, 0))
             self._clear_pending_paste()
+            return
+        if self.is_attached and self.tui_keybindings.copy_message == "ctrl+c":
+            await self.action_quit()
 
     def render_line(self, y: int) -> Strip:
         """Render safely while a narrow terminal leaves no content width.
@@ -737,6 +748,16 @@ class PromptInput(TextArea):
     def action_scroll_up(self) -> None:
         """Use up arrow for completion selection while focused."""
         self.action_completion_previous()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Keep cursor and selection intact when right-clicking to paste."""
+        if event.button == 3:
+            event.prevent_default()
+
+    def on_click(self, event: events.Click) -> None:
+        """Prevent double-right-click from selecting all before bubbling to paste."""
+        if event.button == 3:
+            event.prevent_default()
 
     def on_paste(self, event: events.Paste) -> None:
         """Handle file drops and collapse very large pastes to a placeholder.
@@ -872,13 +893,9 @@ class PromptInput(TextArea):
             event.stop()
             self._completion_target().action_toggle_thinking()
         elif event.key == keybindings.copy_message:
-            if self.selected_text:
-                return
             event.stop()
             event.prevent_default()
-            if self.text:
-                self.text = ""
-                self.move_cursor((0, 0))
+            await self.action_clear_prompt()
         elif event.key == keybindings.completion_next:
             event.stop()
             if self._has_completion_options():
@@ -4757,6 +4774,34 @@ class TauTuiApp(App[None]):
                 pyperclip.copy(text)
         super().copy_to_clipboard(text)
 
+    def read_clipboard(self) -> str:
+        """Read text from the OS clipboard, falling back to Textual's local clipboard."""
+        system_text = read_system_clipboard()
+        if system_text is not None:
+            return system_text
+        return self.clipboard
+
+    async def _handle_ctrl_c(self) -> None:
+        """Clear a non-empty main prompt, or quit when the input box is empty."""
+        if len(self.screen_stack) <= 1:
+            with suppress(NoMatches):
+                prompt = self.screen.query_one("#prompt", PromptInput)
+                if prompt.text:
+                    prompt.text = ""
+                    prompt.move_cursor((0, 0))
+                    prompt._clear_pending_paste()
+                    return
+        await self.action_quit()
+
+    async def action_clear_prompt(self) -> None:
+        """Handle app-level clear/quit binding when focus is outside the prompt."""
+        if self.tui_settings.keybindings.copy_message == "ctrl+c":
+            await self._handle_ctrl_c()
+
+    async def key_ctrl_c(self) -> None:
+        """Fallback handler for Ctrl+C across modal screens or remapped bindings."""
+        await self._handle_ctrl_c()
+
     def _register_tau_textual_themes(self) -> None:
         """Register Tau themes with Textual's theme system.
 
@@ -5017,7 +5062,10 @@ class TauTuiApp(App[None]):
         )
 
     def on_click(self, event: events.Click) -> None:
-        """Return keyboard focus to the prompt after clicks in the main TUI."""
+        """Paste on right-click anywhere in the window; otherwise focus prompt."""
+        if event.button == 3:
+            self._handle_right_click_paste(event)
+            return
         if event.button != 1:
             return
         if self._extension_main_view is not None:
@@ -5029,6 +5077,43 @@ class TauTuiApp(App[None]):
             return
         with suppress(NoMatches):
             self.screen.query_one("#prompt", PromptInput).focus()
+
+    def _resolve_right_click_paste_target(self, clicked: Widget | None) -> TextArea | Input | None:
+        """Pick the writable input widget that should receive a right-click paste."""
+        if isinstance(clicked, (TextArea, Input)):
+            return clicked if _is_writable_input(clicked) else None
+        if _is_writable_input(self.focused):
+            return cast(TextArea | Input, self.focused)
+        if len(self.screen_stack) <= 1 and self._extension_main_view is None:
+            with suppress(NoMatches):
+                prompt = self.screen.query_one("#prompt", PromptInput)
+                if _is_writable_input(prompt) and _is_displayed(prompt):
+                    return prompt
+        candidates = [
+            widget
+            for widget in self.screen.query("TextArea, Input")
+            if _is_writable_input(widget) and _is_displayed(widget)
+        ]
+        if len(candidates) == 1:
+            return cast(TextArea | Input, candidates[0])
+        return None
+
+    def _handle_right_click_paste(self, event: events.Click) -> None:
+        """Paste clipboard text into the resolved writable input widget."""
+        target = self._resolve_right_click_paste_target(event.widget)
+        if target is None:
+            return
+        event.stop()
+        if self.focused is not target:
+            self.screen.set_focus(target, scroll_visible=False)
+        if self.focused is not target:
+            return
+        text = self.read_clipboard()
+        if not text:
+            return
+        # Post to the app rather than the widget so Textual forwards Paste once
+        # with is_forwarded=True instead of delivering and re-forwarding on bubble.
+        self.post_message(events.Paste(text))
 
     @on(events.TextSelected)
     async def on_text_selected(self) -> None:
@@ -8691,6 +8776,20 @@ def _hidden_prompt_bindings(
         for key, action in candidates
         if key not in visible_keys
     ]
+
+
+def _is_writable_input(widget: Widget | None) -> bool:
+    """Return whether *widget* is a writable TextArea or Input."""
+    return (
+        isinstance(widget, (TextArea, Input))
+        and not widget.disabled
+        and not (isinstance(widget, TextArea) and widget.read_only)
+    )
+
+
+def _is_displayed(widget: Widget) -> bool:
+    """Return whether *widget* and all its ancestors are displayed."""
+    return all(getattr(node, "display", True) for node in widget.ancestors_with_self)
 
 
 def _text_end_location(text: str) -> tuple[int, int]:
