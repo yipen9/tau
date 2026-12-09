@@ -25,6 +25,7 @@ from tau_agent import (
     TextContent,
     ToolCall,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
     ToolResultMessage,
     UserMessage,
@@ -577,3 +578,75 @@ async def test_agent_loop_stops_with_assistant_error_after_max_turns() -> None:
     assert error.stop_reason == "error"
     assert error.error_message == "Agent stopped after max_turns=1"
     assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_agent_loop_skips_remaining_tools_when_steering_queued_mid_batch() -> None:
+    calls = [
+        ToolCall(id="call-1", name="work", arguments={"step": 1}),
+        ToolCall(id="call-2", name="work", arguments={"step": 2}),
+        ToolCall(id="call-3", name="work", arguments={"step": 3}),
+    ]
+    executed: list[str] = []
+    steering_queue: list[UserMessage] = []
+
+    async def execute(
+        tool_call_id: str,
+        arguments: Mapping[str, JSONValue],
+        signal=None,  # noqa: ANN001
+        on_update=None,  # noqa: ANN001
+    ) -> AgentToolResult:
+        del arguments, signal, on_update
+        executed.append(tool_call_id)
+        if tool_call_id == "call-1":
+            steering_queue.append(UserMessage(content="steer mid-batch"))
+        return AgentToolResult(content=f"done {tool_call_id}")
+
+    first = AssistantMessage(content=calls, model="fake")
+    second = AssistantMessage(content="steered response", model="fake")
+    provider = FakeProvider(
+        [
+            [
+                assistant_start(),
+                *(tool_call_end(call) for call in calls),
+                assistant_done(first, "toolUse"),
+            ],
+            [assistant_start(), assistant_done(second)],
+        ]
+    )
+
+    def drain_steering() -> tuple[UserMessage, ...]:
+        return (steering_queue.pop(0),) if steering_queue else ()
+
+    messages: list[AgentMessage] = [UserMessage(content="start")]
+    events = await _collect(
+        run_agent_loop(
+            provider=provider,
+            model="fake",
+            system="You are Tau.",
+            messages=messages,
+            tools=[_tool("work", execute)],
+            get_steering_messages=drain_steering,
+        )
+    )
+
+    assert executed == ["call-1"]
+    tool_results = [m for m in messages if isinstance(m, ToolResultMessage)]
+    assert [(m.tool_call_id, m.is_error, m.text) for m in tool_results] == [
+        ("call-1", False, "done call-1"),
+        ("call-2", True, "Skipped due to queued user message."),
+        ("call-3", True, "Skipped due to queued user message."),
+    ]
+    started_ids = [
+        event.tool_call_id for event in events if isinstance(event, ToolExecutionStartEvent)
+    ]
+    ended_ids = [event.tool_call_id for event in events if isinstance(event, ToolExecutionEndEvent)]
+    assert started_ids == ["call-1", "call-2", "call-3"]
+    assert ended_ids == ["call-1", "call-2", "call-3"]
+    assert [m.text for m in messages if isinstance(m, UserMessage)] == [
+        "start",
+        "steer mid-batch",
+    ]
+    assert len(provider.calls) == 2
+    assert isinstance(provider.calls[1][2][-1], UserMessage)
+    assert provider.calls[1][2][-1].text == "steer mid-batch"

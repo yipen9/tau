@@ -531,10 +531,11 @@ def _system_command(context: CommandContext) -> CommandResult:
 def _hotkeys_command(context: CommandContext) -> CommandResult:
     lines = [
         "Common keyboard shortcuts:",
-        "- Enter: submit prompt",
+        "- Enter: submit prompt (or queue steering while running)",
         "- Shift+Enter: insert newline",
         "- Alt+Enter: queue follow-up while running",
-        "- Esc: cancel active run",
+        "- Alt+Up: restore queued messages to editor without cancelling",
+        "- Esc: send queued steering now, or cancel active run",
         "- Ctrl+K: open slash-command completions",
         "- Ctrl+R: open session picker",
         "- Ctrl+P / Shift+Ctrl+P: cycle scoped models forward / backward",

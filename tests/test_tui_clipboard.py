@@ -10,22 +10,26 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from textual import events
 from textual.screen import ModalScreen
 from textual.selection import SELECT_ALL, Selection
-from textual.widgets import Input, TextArea
+from textual.widgets import Collapsible, Input, TextArea
+from textual.widgets._collapsible import CollapsibleTitle
 
 from tau_agent import UserMessage
 from tau_coding.tui import clipboard as clipboard_module
 from tau_coding.tui.app import (
     COPY_NOTIFICATION_TIMEOUT_SECONDS,
     PASTE_DISPLAY_THRESHOLD,
+    RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS,
+    RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS,
     ExtensionConfirmScreen,
     ExtensionInputScreen,
     PromptInput,
     TauTuiApp,
 )
 from tau_coding.tui.config import TAU_DARK_THEME
-from tau_coding.tui.widgets import TranscriptMessageWidget
+from tau_coding.tui.widgets import TranscriptMessageWidget, TranscriptView
 from test_tui_app import FakeSession
 
 
@@ -526,8 +530,8 @@ class TestRightClickPaste:
             assert copied == ["world"]
             assert prompt.text == "hello world"
             assert prompt.selected_text == ""
-            assert COPY_NOTIFICATION_TIMEOUT_SECONDS == 1.0
-            assert notifications == [("Copied selection to clipboard.", 1.0)]
+            assert COPY_NOTIFICATION_TIMEOUT_SECONDS == 0.8
+            assert notifications == [("Copied selection to clipboard.", 0.8)]
 
     @pytest.mark.anyio
     async def test_right_click_transcript_selection_copies_without_pasting(
@@ -732,9 +736,11 @@ class TestRightClickPaste:
             assert app.query_one("#prompt", PromptInput).text == ""
 
     @pytest.mark.anyio
-    async def test_double_right_click_pastes_twice_without_selecting_all(
+    async def test_rapid_double_right_click_pastes_once_without_selecting_all(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        now = 100.0
+        monkeypatch.setattr("tau_coding.tui.app._monotonic_time", lambda: now)
         monkeypatch.setattr(
             "tau_coding.tui.app.read_system_clipboard",
             lambda: "ab",
@@ -749,5 +755,372 @@ class TestRightClickPaste:
             await pilot.click("#prompt", offset=(1, 1), button=3, times=2)
             await pilot.pause()
 
-            assert prompt.text == "start abab"
+            assert prompt.text == "start ab"
             assert prompt.selected_text == ""
+
+            now += RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS + 0.05
+            await pilot.click("#prompt", offset=(1, 1), button=3)
+            await pilot.pause()
+
+            assert prompt.text == "start abab"
+
+    @pytest.mark.anyio
+    async def test_stray_right_mouse_up_without_mouse_down_does_not_paste(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "ab",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "start "
+            prompt.cursor_position = len(prompt.text)
+
+            await pilot.click("#prompt", offset=(1, 1), button=1)
+            await pilot.pause()
+
+            region = prompt.region
+            app.post_message(
+                events.MouseUp(
+                    None,
+                    region.x + 1,
+                    region.y + 1,
+                    0,
+                    0,
+                    3,
+                    False,
+                    False,
+                    False,
+                    screen_x=region.x + 1,
+                    screen_y=region.y + 1,
+                )
+            )
+            await pilot.pause()
+
+            assert prompt.text == "start "
+
+    @pytest.mark.anyio
+    async def test_right_click_dedupes_against_terminal_paste_in_both_orders(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 200.0
+        monkeypatch.setattr("tau_coding.tui.app._monotonic_time", lambda: now)
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "hello\nworld",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+
+            # Terminal paste arrives first, then right-click paste fires immediately.
+            app.post_message(events.Paste("hello\r\nworld"))
+            await pilot.pause()
+            await pilot.click("#prompt", offset=(1, 1), button=3)
+            await pilot.pause()
+            assert prompt.text == "hello\nworld"
+
+            # Advance past dedupe & debounce windows, reset prompt, test reverse order.
+            now += (
+                max(
+                    RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS,
+                    RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS,
+                )
+                + 0.1
+            )
+            prompt.text = ""
+            await pilot.click("#prompt", offset=(1, 1), button=3)
+            await pilot.pause()
+            app.post_message(events.Paste("hello\r\nworld"))
+            await pilot.pause()
+            assert prompt.text == "hello\nworld"
+
+            # Normal consecutive terminal pastes (without right-click) still paste twice.
+            now += (
+                max(
+                    RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS,
+                    RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS,
+                )
+                + 0.1
+            )
+            prompt.text = ""
+            app.post_message(events.Paste("hello"))
+            app.post_message(events.Paste("hello"))
+            await pilot.pause()
+            assert prompt.text == "hellohello"
+
+    @pytest.mark.anyio
+    async def test_rapid_double_right_click_after_copy_does_not_paste(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 300.0
+        copied: list[str] = []
+        monkeypatch.setattr("tau_coding.tui.app._monotonic_time", lambda: now)
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "SHOULD NOT PASTE",
+        )
+        app = TauTuiApp(FakeSession())
+        monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            prompt.text = "hello world"
+            prompt.selection = Selection((0, 6), (0, 11))
+
+            await pilot.click("#prompt", offset=(2, 1), button=3, times=2)
+            await pilot.pause()
+
+            assert copied == ["world"]
+            assert prompt.text == "hello world"
+            assert prompt.selected_text == ""
+
+    @pytest.mark.anyio
+    async def test_right_click_transcript_and_sidebar_with_terminal_paste_pastes_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 400.0
+        monkeypatch.setattr("tau_coding.tui.app._monotonic_time", lambda: now)
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "hello\nworld",
+        )
+        app = TauTuiApp(FakeSession(messages=(UserMessage(content="transcript line"),)))
+
+        def _post_right_button(event_cls: type[events.MouseEvent], x: int, y: int) -> None:
+            app.post_message(
+                event_cls(
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    3,
+                    False,
+                    False,
+                    False,
+                    screen_x=x,
+                    screen_y=y,
+                )
+            )
+
+        async with app.run_test(size=(160, 40)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", PromptInput)
+            transcript = app.query_one("#transcript", TranscriptView)
+            sidebar = app.query_one("#sidebar")
+
+            tx = transcript.region.x + 2
+            ty = transcript.region.y + 2
+
+            # Case 1: Paste arrives while #transcript is focused, followed immediately
+            # by MouseDown(3) + MouseUp(3) in the same burst without pausing.
+            transcript.focus()
+            await pilot.pause()
+            assert app.focused is transcript
+            app.post_message(events.Paste("hello\r\nworld"))
+            _post_right_button(events.MouseDown, tx, ty)
+            _post_right_button(events.MouseUp, tx, ty)
+            await pilot.pause()
+            assert app.focused is prompt
+            assert prompt.text == "hello\nworld"
+
+            # Case 2: MouseDown(3) -> Paste -> MouseUp(3) on #transcript.
+            now += (
+                max(
+                    RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS,
+                    RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS,
+                )
+                + 0.1
+            )
+            prompt.text = ""
+            transcript.focus()
+            await pilot.pause()
+            _post_right_button(events.MouseDown, tx, ty)
+            app.post_message(events.Paste("hello\r\nworld"))
+            _post_right_button(events.MouseUp, tx, ty)
+            await pilot.pause()
+            assert app.focused is prompt
+            assert prompt.text == "hello\nworld"
+
+            # Case 3: MouseDown(3) + MouseUp(3) -> Paste on sidebar.
+            now += (
+                max(
+                    RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS,
+                    RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS,
+                )
+                + 0.1
+            )
+            prompt.text = ""
+            sx = sidebar.region.x + 2
+            sy = sidebar.region.y + 2
+            _post_right_button(events.MouseDown, sx, sy)
+            _post_right_button(events.MouseUp, sx, sy)
+            app.post_message(events.Paste("hello\r\nworld"))
+            await pilot.pause()
+            assert app.focused is prompt
+            assert prompt.text == "hello\nworld"
+
+    @pytest.mark.anyio
+    async def test_terminal_paste_only_while_non_input_focused_routes_to_prompt_and_respects_modals(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "unused",
+        )
+        app = TauTuiApp(FakeSession())
+
+        async with app.run_test(size=(100, 30)) as pilot:
+            prompt = app.query_one("#prompt", PromptInput)
+            transcript = app.query_one("#transcript", TranscriptView)
+
+            transcript.focus()
+            await pilot.pause()
+            assert app.focused is transcript
+
+            app.post_message(events.Paste("from non-input focus"))
+            await pilot.pause()
+            assert app.focused is prompt
+            assert prompt.text == "from non-input focus"
+
+            # Read-only modal must refuse terminal paste and not leak to #prompt.
+            readonly_modal = _ReadOnlyModal()
+            app.push_screen(readonly_modal)
+            await pilot.pause()
+            readonly_area = readonly_modal.query_one("#readonly-area", TextArea)
+            readonly_area.focus()
+            await pilot.pause()
+            app.post_message(events.Paste("blocked readonly"))
+            await pilot.pause()
+            assert readonly_area.text == "locked text"
+            assert prompt.text == "from non-input focus"
+            app.pop_screen()
+            await pilot.pause()
+
+            # Confirm modal without writable inputs must not leak to #prompt.
+            confirm = ExtensionConfirmScreen("Confirm", "Proceed?", theme=TAU_DARK_THEME)
+            app.push_screen(confirm)
+            await pilot.pause()
+            app.post_message(events.Paste("blocked confirm"))
+            await pilot.pause()
+            assert prompt.text == "from non-input focus"
+
+    @pytest.mark.anyio
+    async def test_right_click_pastes_across_scrollbar_drift_and_skips_readonly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 500.0
+        monkeypatch.setattr("tau_coding.tui.app._monotonic_time", lambda: now)
+        monkeypatch.setattr(
+            "tau_coding.tui.app.read_system_clipboard",
+            lambda: "pasted",
+        )
+        long_text = "\n".join(f"line {i}" for i in range(60))
+        app = TauTuiApp(FakeSession(messages=(UserMessage(content=long_text),)))
+
+        def _right_click_coords(down_x: int, down_y: int, up_x: int, up_y: int) -> None:
+            app.post_message(
+                events.MouseDown(
+                    None,
+                    down_x,
+                    down_y,
+                    0,
+                    0,
+                    3,
+                    False,
+                    False,
+                    False,
+                    screen_x=down_x,
+                    screen_y=down_y,
+                )
+            )
+            app.post_message(
+                events.MouseUp(
+                    None,
+                    up_x,
+                    up_y,
+                    0,
+                    0,
+                    3,
+                    False,
+                    False,
+                    False,
+                    screen_x=up_x,
+                    screen_y=up_y,
+                )
+            )
+
+        async with app.run_test(size=(160, 40)) as pilot:
+            await pilot.pause()
+            prompt = app.query_one("#prompt", PromptInput)
+            transcript = app.query_one("#transcript", TranscriptView)
+            skills_collapsible = app.query_one("#sidebar-skills", Collapsible)
+            skills_title = skills_collapsible.query_one(CollapsibleTitle)
+            initial_collapsed = skills_collapsible.collapsed
+
+            # 1. Right-click on CollapsibleTitle pastes into #prompt without toggling.
+            cx = skills_title.region.x + 1
+            cy = skills_title.region.y
+            _right_click_coords(cx, cy, cx, cy)
+            await pilot.pause()
+            assert prompt.text == "pasted"
+            assert skills_collapsible.collapsed is initial_collapsed
+            assert app.focused is prompt
+
+            # 2. Right-click on sidebar scrollbar pastes into #prompt.
+            now += RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS + 0.1
+            prompt.text = ""
+            skills_collapsible.collapsed = False
+            app.query_one("#sidebar-prompts", Collapsible).collapsed = False
+            await pilot.pause()
+            sidebar_scroll = app.query_one("#sidebar-scroll")
+            scrollbar = sidebar_scroll.vertical_scrollbar
+            assert scrollbar.region.width > 0
+            sbx = scrollbar.region.x
+            sby = scrollbar.region.y + 1
+            _right_click_coords(sbx, sby, sbx, sby)
+            await pilot.pause()
+            assert prompt.text == "pasted"
+            assert app.focused is prompt
+
+            # 3. Right-click on #transcript keeps focus on #prompt even on MouseDown(3),
+            #    and pointer drift from #transcript to another non-input widget still pastes.
+            now += RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS + 0.1
+            prompt.text = ""
+            prompt.focus()
+            await pilot.pause()
+            tx = transcript.region.x + 2
+            ty = transcript.region.y + 2
+            app.post_message(
+                events.MouseDown(
+                    None, tx, ty, 0, 0, 3, False, False, False, screen_x=tx, screen_y=ty
+                )
+            )
+            await pilot.pause()
+            assert app.focused is prompt
+            footer = app.query_one("#compact-session-info")
+            fx = footer.region.x + 2
+            fy = footer.region.y
+            app.post_message(
+                events.MouseUp(None, fx, fy, 0, 0, 3, False, False, False, screen_x=fx, screen_y=fy)
+            )
+            await pilot.pause()
+            assert prompt.text == "pasted"
+            assert app.focused is prompt
+
+            # 4. Right-click on #readonly-area via MouseDown(3)/MouseUp(3) does NOT paste.
+            now += RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS + 0.1
+            modal = _ReadOnlyModal()
+            app.push_screen(modal)
+            await pilot.pause()
+            readonly_area = modal.query_one("#readonly-area", TextArea)
+            rx = readonly_area.region.x + 1
+            ry = readonly_area.region.y + 1
+            _right_click_coords(rx, ry, rx, ry)
+            await pilot.pause()
+            assert readonly_area.text == "locked text"

@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 from PIL import Image
 
 from conftest import isolate_home
-from pi_event_helpers import assistant_done, assistant_error, assistant_start
+from pi_event_helpers import assistant_done, assistant_error, assistant_start, tool_call_end
 from tau_agent import (
     AgentMessage,
     AgentTool,
@@ -7900,3 +7901,103 @@ async def test_dynamic_provider_rejects_unsupported_thinking_override(
         await CodingSession.load(
             _dynamic_thinking_override_config(tmp_path, thinking_level_override="max")
         )
+
+
+@pytest.mark.anyio
+async def test_cancel_mid_tool_and_continue_delivers_steering_then_follow_up(
+    tmp_path: Path,
+) -> None:
+    storage = JsonlSessionStorage(tmp_path / "session.jsonl")
+    tool_started = asyncio.Event()
+    call = ToolCall(id="call-slow", name="slow_tool", arguments={})
+
+    async def slow_execute(
+        tool_call_id: str,
+        arguments: dict[str, object],
+        signal: CancellationToken | None = None,
+        on_update: object = None,
+    ) -> AgentToolResult:
+        del tool_call_id, arguments, signal, on_update
+        tool_started.set()
+        await asyncio.Future()
+        return AgentToolResult(content="unreachable")
+
+    tool = AgentTool(
+        name="slow_tool",
+        label="Slow tool",
+        description="Waits until cancelled",
+        parameters={"type": "object", "properties": {}},
+        execute_fn=slow_execute,
+    )
+    provider = FakeProvider(
+        [
+            [
+                assistant_start(),
+                tool_call_end(call),
+                assistant_done(AssistantMessage(content=[call], model="fake"), "toolUse"),
+            ],
+            [assistant_start(), assistant_done(AssistantMessage(content="Steered", model="fake"))],
+            [
+                assistant_start(),
+                assistant_done(AssistantMessage(content="Followed up", model="fake")),
+            ],
+        ]
+    )
+    config = CodingSessionConfig(
+        provider=provider,
+        model="fake",
+        system="You are Tau.",
+        tools=[tool],
+        storage=storage,
+        cwd=tmp_path,
+    )
+    session = await CodingSession.load(config)
+    try:
+
+        async def run_initial() -> None:
+            async for _event in session.prompt("Start slow work"):
+                pass
+
+        task = asyncio.create_task(run_initial())
+        await tool_started.wait()
+
+        await _collect_session_events(session.prompt("Steer now", streaming_behavior="steer"))
+        await _collect_session_events(
+            session.prompt("Follow up later", streaming_behavior="follow_up")
+        )
+
+        session.cancel()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+        assert session.is_running is False
+        assert session.queued_steering_messages == ("Steer now",)
+        assert session.queued_follow_up_messages == ("Follow up later",)
+
+        await _collect_session_events(session.continue_())
+
+        assert session.queued_steering_messages == ()
+        assert session.queued_follow_up_messages == ()
+        _assert_messages(
+            session.messages,
+            (
+                UserMessage(content="Start slow work"),
+                AssistantMessage(content=[call], model="fake", stop_reason="toolUse"),
+                ToolResultMessage(
+                    tool_call_id="call-slow",
+                    tool_name="slow_tool",
+                    content=[TextContent(text="Tool call interrupted by user")],
+                    is_error=True,
+                ),
+                UserMessage(content="Steer now"),
+                AssistantMessage(content="Steered", model="fake"),
+                UserMessage(content="Follow up later"),
+                AssistantMessage(content="Followed up", model="fake"),
+            ),
+        )
+        entries = await storage.read_all()
+        persisted = [entry.message for entry in entries if entry.type == "message"]
+        assert persisted == list(session.messages)
+    finally:
+        await session.aclose()

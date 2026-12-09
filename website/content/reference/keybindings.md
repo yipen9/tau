@@ -13,10 +13,11 @@ These are the default keys in the interactive [TUI](/guides/tui/). Run
 | --- | --- |
 | `Enter` | Accept a highlighted non-file completion; otherwise submit the prompt exactly as typed (including `@` file-reference text) |
 | `Shift+Enter` | Insert a newline |
-| `Esc` | Cancel the active run |
+| `Esc` | Send queued steering immediately by interrupting the active turn, or cancel the active run and restore any queued messages to the editor |
 | `Enter` (while running) | Queue text as steering for the current run |
 | `Alt+Enter` | Queue a follow-up that waits until the run would stop |
-| `Up` (empty prompt, running) | Edit the most recently queued follow-up |
+| `Alt+Up` | Restore all queued steering and follow-up messages to the editor without cancelling |
+| `Up` (empty prompt, running) | Edit the most recently queued follow-up or steering message |
 
 ## Navigation & pickers
 

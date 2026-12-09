@@ -324,6 +324,8 @@ class FakeSession:
         self.streaming_behaviors: list[str | None] = []
         self.terminal_commands: list[tuple[str, bool]] = []
         self.cancel_count = 0
+        self.continue_calls = 0
+        self.continue_events: tuple[AgentEvent, ...] = ()
         self.export_calls: list[tuple[Path | None, str | None]] = []
         self.session_start_emissions = 0
 
@@ -592,6 +594,31 @@ class FakeSession:
         message = self.queued_steering_messages[-1]
         self.queued_steering_messages = self.queued_steering_messages[:-1]
         return message
+
+    def clear_queued_messages(self) -> SimpleNamespace:
+        snapshot = SimpleNamespace(
+            steering=self.queued_steering_messages,
+            follow_up=self.queued_follow_up_messages,
+        )
+        self.queued_steering_messages = ()
+        self.queued_follow_up_messages = ()
+        return snapshot
+
+    async def continue_(self) -> AsyncIterator[AgentEvent]:
+        self.continue_calls += 1
+        if self.continue_events:
+            for event in self.continue_events:
+                yield event
+            return
+        if self.queued_steering_messages:
+            steering = self.queued_steering_messages[0]
+            self.queued_steering_messages = self.queued_steering_messages[1:]
+            yield AgentStartEvent()
+            yield self.queue_update_event()
+            yield MessageEndEvent(message=UserMessage(content=steering))
+            yield MessageEndEvent(message=AssistantMessage(content=f"Steered: {steering}"))
+            yield AgentEndEvent(messages=[])
+            yield AgentSettledEvent()
 
     async def prompt(
         self,
@@ -13491,3 +13518,238 @@ async def test_tui_login_provider_search_autofocus() -> None:
 
         search = app.screen.query_one("#login-provider-search", Input)
         assert search.has_focus, "Search input failed to automatically gain focus on screen mount."
+
+
+@pytest.mark.anyio
+async def test_tui_app_escape_with_queued_steering_interrupts_and_sends_immediately() -> None:
+    started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class SlowFakeSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self._running = False
+
+        @property
+        def is_running(self) -> bool:
+            return self._running
+
+        def cancel(self) -> None:
+            super().cancel()
+            cancelled.set()
+
+        async def prompt(
+            self,
+            text: str,
+            *,
+            streaming_behavior: str | None = None,
+            source: str = "interactive",
+            custom_type: str | None = None,
+            details: dict[str, object] | None = None,
+        ) -> AsyncIterator[AgentEvent]:
+            if streaming_behavior is not None:
+                async for ev in super().prompt(
+                    text,
+                    streaming_behavior=streaming_behavior,
+                    source=source,
+                    custom_type=custom_type,
+                    details=details,
+                ):
+                    yield ev
+                return
+            self._running = True
+            self.prompt_texts.append(text)
+            yield AgentStartEvent()
+            yield MessageEndEvent(message=UserMessage(content=text))
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await release_cleanup.wait()
+                self._running = False
+
+        async def continue_(self) -> AsyncIterator[AgentEvent]:
+            assert self._running is False
+            self.continue_calls += 1
+            steering = self.queued_steering_messages[0]
+            self.queued_steering_messages = self.queued_steering_messages[1:]
+            self._running = True
+            try:
+                yield AgentStartEvent()
+                yield self.queue_update_event()
+                yield MessageEndEvent(message=UserMessage(content=steering))
+                yield MessageEndEvent(message=AssistantMessage(content=f"Steered: {steering}"))
+                yield AgentEndEvent(messages=[])
+                yield AgentSettledEvent()
+            finally:
+                self._running = False
+
+    session = SlowFakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+    app._notify = lambda message, **kwargs: notifications.append(message)  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "initial prompt"
+        await pilot.press("enter")
+        await started.wait()
+
+        # Queue one steering message and one follow-up while active turn is blocked.
+        prompt.text = "steer immediately"
+        await pilot.press("enter")
+        await pilot.pause()
+        prompt.text = "after steer"
+        await pilot.press("alt+enter")
+        await pilot.pause()
+
+        assert _visible_footer_bindings(app)["Send steering"] == "escape"
+
+        # First Esc cancels active turn, waits for teardown, and sends steering.
+        await pilot.press("escape")
+        await cancelled.wait()
+        release_cleanup.set()
+        await pilot.pause()
+        await pilot.pause()
+
+        assert session.cancel_count == 1
+        assert session.continue_calls == 1
+        assert session.queued_steering_messages == ()
+        assert session.queued_follow_up_messages == ("after steer",)
+        assert app.state.queued_steering == ()
+        assert app.state.queued_follow_up == ("after steer",)
+        assert app.state.running is False
+        assert "Interrupted current turn; sending steering message." in notifications
+        assert any(item.text == "steer immediately" for item in app.state.items)
+        assert any(item.text == "Steered: steer immediately" for item in app.state.items)
+
+
+@pytest.mark.anyio
+async def test_tui_app_double_escape_during_steering_handoff_aborts_and_restores_to_editor() -> (
+    None
+):
+    started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    class BlockingFakeSession(FakeSession):
+        @property
+        def is_running(self) -> bool:
+            return False
+
+        async def prompt(
+            self,
+            text: str,
+            *,
+            streaming_behavior: str | None = None,
+            source: str = "interactive",
+            custom_type: str | None = None,
+            details: dict[str, object] | None = None,
+        ) -> AsyncIterator[AgentEvent]:
+            if streaming_behavior is not None:
+                async for ev in super().prompt(
+                    text,
+                    streaming_behavior=streaming_behavior,
+                    source=source,
+                    custom_type=custom_type,
+                    details=details,
+                ):
+                    yield ev
+                return
+            yield AgentStartEvent()
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await release_cleanup.wait()
+
+    session = BlockingFakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+    app._notify = lambda message, **kwargs: notifications.append(message)  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "initial"
+        await pilot.press("enter")
+        await started.wait()
+
+        prompt.text = "unsent steering"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        # First Esc starts handoff while worker cleanup is still pending.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._is_steering_handoff_active()
+
+        # Second Esc during handoff stops completely and restores unsent steering.
+        await pilot.press("escape")
+        release_cleanup.set()
+        await pilot.pause()
+
+        assert not app._is_steering_handoff_active()
+        assert session.continue_calls == 0
+        assert session.queued_steering_messages == ()
+        assert app.state.queued_steering == ()
+        assert app.state.running is False
+        assert prompt.text == "unsent steering"
+        assert notifications == ["Interrupted current operation."]
+
+
+@pytest.mark.anyio
+async def test_tui_app_escape_without_steering_restores_follow_up_and_keeps_draft() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+    app._notify = lambda message, **kwargs: notifications.append(message)  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app.state.running = True
+        session.queued_follow_up_messages = ("queued follow-up",)
+        app._refresh()
+
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "existing draft"
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+        assert session.cancel_count == 1
+        assert session.continue_calls == 0
+        assert session.queued_follow_up_messages == ()
+        assert app.state.queued_follow_up == ()
+        assert app.state.running is False
+        assert prompt.text == "queued follow-up\n\nexisting draft"
+        assert notifications == ["Interrupted current operation."]
+
+
+@pytest.mark.anyio
+async def test_tui_app_alt_up_dequeues_all_messages_without_cancelling_run() -> None:
+    session = FakeSession()
+    app = TauTuiApp(session)
+    notifications: list[str] = []
+    app._notify = lambda message, **kwargs: notifications.append(message)  # type: ignore[method-assign]
+
+    async with app.run_test() as pilot:
+        app.state.running = True
+        session.queued_steering_messages = ("steer 1", "steer 2")
+        session.queued_follow_up_messages = ("follow 1",)
+        app._refresh()
+
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.focus()
+        prompt.text = "draft"
+
+        await pilot.press("alt+up")
+        await pilot.pause()
+
+        assert session.cancel_count == 0
+        assert app.state.running is True
+        assert session.queued_steering_messages == ()
+        assert session.queued_follow_up_messages == ()
+        assert app.state.queued_steering == ()
+        assert app.state.queued_follow_up == ()
+        assert app.query_one("#queued-messages").display is False
+        assert prompt.text == "steer 1\n\nsteer 2\n\nfollow 1\n\ndraft"
+        assert notifications == ["Restored 3 queued messages to editor."]

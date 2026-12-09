@@ -54,14 +54,19 @@ conversation history.
 
 While the agent is working you don't have to wait:
 
-- **Esc** cancels the active run. Cancellation is treated as an intentional stop,
-  not an error.
 - **Enter** (while running) queues your text as **steering** — extra guidance
-  applied to the current run.
+  injected into the current run at the next tool boundary (skipping any
+  remaining tool calls in the current batch) or after the current turn.
+- **Esc** when steering is queued interrupts the active turn, finishes cleanup,
+  and sends the queued steering immediately. Press **Esc** again during the
+  handoff (or press **Esc** with no steering queued) to stop the run and restore
+  any queued messages back into the prompt editor.
 - **Alt+Enter** queues a **follow-up** — a prompt that waits until the current
   run would otherwise finish.
+- **Alt+Up** restores all queued steering and follow-up messages back into the
+  prompt editor without cancelling the active run.
 - Press **Up** on an empty prompt while running to pull the most recently queued
-  follow-up back into the prompt for editing.
+  follow-up or steering message back into the prompt for editing.
 
 ## The command palette and slash commands
 

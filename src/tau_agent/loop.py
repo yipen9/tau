@@ -174,15 +174,25 @@ async def run_agent_loop(
             tool_results: list[ToolResultMessage] = []
             calls = list(assistant.tool_calls)
             all_tools_terminate = True
-            for call in calls:
+            steering_after_tool: tuple[AgentMessage, ...] = ()
+            for index, call in enumerate(calls):
                 cancelled_before = signal is not None and signal.is_cancelled()
-                async for event in _execute_tool_call(
-                    call,
-                    tool_by_name,
-                    signal,
-                    before_tool_call,
-                    after_tool_call,
-                ):
+                call_events = (
+                    _skip_tool_call(
+                        call,
+                        reason="Skipped due to queued user message.",
+                        after_tool_call=after_tool_call,
+                    )
+                    if steering_after_tool
+                    else _execute_tool_call(
+                        call,
+                        tool_by_name,
+                        signal,
+                        before_tool_call,
+                        after_tool_call,
+                    )
+                )
+                async for event in call_events:
                     if isinstance(event, ToolExecutionEndEvent):
                         all_tools_terminate = all_tools_terminate and event.result.terminate is True
                     yield event
@@ -200,6 +210,13 @@ async def run_agent_loop(
                             and event.message.is_error
                         ):
                             stop_note = event.message.text or None
+                if (
+                    not steering_after_tool
+                    and index < len(calls) - 1
+                    and get_steering_messages is not None
+                    and not (signal is not None and signal.is_cancelled())
+                ):
+                    steering_after_tool = tuple(get_steering_messages())
 
             # Termination is a batch scheduling hint, not an interruption of
             # sibling tools or cancellation. Only final, post-hook results count.
@@ -216,7 +233,11 @@ async def run_agent_loop(
 
             turn += 1
             explicit_continuation = decision is not None and decision.action == "continue"
-            pending = tuple(get_steering_messages() if get_steering_messages else ())
+            pending = (
+                steering_after_tool
+                if steering_after_tool
+                else tuple(get_steering_messages() if get_steering_messages else ())
+            )
             if has_more_tools or pending:
                 explicit_continuation = False
 
@@ -353,6 +374,62 @@ def _response_timing(
     )
 
 
+async def _skip_tool_call(
+    call: ToolCall,
+    *,
+    reason: str,
+    after_tool_call: AfterToolCall | None,
+) -> AsyncIterator[AgentEvent]:
+    """Emit standard skipped tool events when mid-batch steering interrupts.
+
+    The tool never runs, so ``before_tool_call`` is intentionally not invoked
+    (there is nothing to approve or block). ``after_tool_call`` still sees the
+    synthetic error result so result-shaping hooks observe every tool call that
+    produces a ``ToolResultMessage``.
+    """
+    yield ToolExecutionStartEvent(
+        tool_call_id=call.id,
+        tool_name=call.name,
+        args=call.arguments,
+    )
+    async for event in _emit_tool_result_events(
+        call,
+        _error_result(reason),
+        is_error=True,
+        after_tool_call=after_tool_call,
+    ):
+        yield event
+
+
+async def _emit_tool_result_events(
+    call: ToolCall,
+    result: AgentToolResult,
+    *,
+    is_error: bool,
+    after_tool_call: AfterToolCall | None,
+) -> AsyncIterator[AgentEvent]:
+    """Run after-tool hooks and emit end + message events for one tool call."""
+    if after_tool_call is not None:
+        result, is_error = await after_tool_call(call, result, is_error)
+
+    yield ToolExecutionEndEvent(
+        tool_call_id=call.id,
+        tool_name=call.name,
+        result=result,
+        is_error=is_error,
+    )
+    message = ToolResultMessage(
+        tool_call_id=call.id,
+        tool_name=call.name,
+        content=result.content,
+        details=result.details,
+        added_tool_names=result.added_tool_names,
+        is_error=is_error,
+    )
+    yield MessageStartEvent(message=message)
+    yield MessageEndEvent(message=message)
+
+
 async def _execute_tool_call(
     call: ToolCall,
     tools: Mapping[str, AgentTool],
@@ -392,25 +469,13 @@ async def _execute_tool_call(
                     partial_result=update,
                 )
 
-    if after_tool_call is not None:
-        result, is_error = await after_tool_call(call, result, is_error)
-
-    yield ToolExecutionEndEvent(
-        tool_call_id=call.id,
-        tool_name=call.name,
-        result=result,
+    async for event in _emit_tool_result_events(
+        call,
+        result,
         is_error=is_error,
-    )
-    message = ToolResultMessage(
-        tool_call_id=call.id,
-        tool_name=call.name,
-        content=result.content,
-        details=result.details,
-        added_tool_names=result.added_tool_names,
-        is_error=is_error,
-    )
-    yield MessageStartEvent(message=message)
-    yield MessageEndEvent(message=message)
+        after_tool_call=after_tool_call,
+    ):
+        yield event
 
 
 async def _run_tool(

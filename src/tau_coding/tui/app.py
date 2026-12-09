@@ -9,6 +9,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
@@ -19,6 +20,7 @@ from inspect import isawaitable
 from io import StringIO
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal, Protocol, TypeVar, cast
+from weakref import WeakSet
 
 from rich.console import Console, Group
 from rich.style import Style
@@ -29,7 +31,9 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingsMap
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
+from textual.errors import NoWidget
 from textual.events import Key, Resize
+from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.timer import Timer
@@ -545,6 +549,8 @@ class CompletionActionTarget(Protocol):
 
     def action_edit_queued_message(self) -> bool: ...
 
+    def action_dequeue_messages(self) -> int: ...
+
     async def action_submit_prompt(self) -> None: ...
 
     async def action_submit_follow_up(self) -> None: ...
@@ -586,6 +592,7 @@ class PromptInput(TextArea):
         self.tui_keybindings = tui_keybindings or TuiKeybindings()
         self._base_bindings = self._bindings.copy()
         self._footer_mode: Literal["normal", "completion", "file_completion", "running"] = "normal"
+        self._has_steering = False
         self._pending_pastes: list[tuple[str, str]] = []
         self._paste_placeholder_counter = 0
         self._apply_prompt_bindings()
@@ -593,11 +600,14 @@ class PromptInput(TextArea):
     def set_footer_mode(
         self,
         mode: Literal["normal", "completion", "file_completion", "running"],
+        *,
+        has_steering: bool = False,
     ) -> None:
         """Switch the prompt bindings shown by Textual's built-in footer."""
-        if mode == self._footer_mode:
+        if mode == self._footer_mode and has_steering == self._has_steering:
             return
         self._footer_mode = mode
+        self._has_steering = has_steering
         self._apply_prompt_bindings()
         self.refresh_bindings()
 
@@ -605,7 +615,13 @@ class PromptInput(TextArea):
         self._bindings = BindingsMap.merge(
             [
                 self._base_bindings,
-                BindingsMap(_prompt_bindings(self.tui_keybindings, mode=self._footer_mode)),
+                BindingsMap(
+                    _prompt_bindings(
+                        self.tui_keybindings,
+                        mode=self._footer_mode,
+                        has_steering=self._has_steering,
+                    )
+                ),
             ]
         )
 
@@ -683,6 +699,10 @@ class PromptInput(TextArea):
     def action_toggle_thinking(self) -> None:
         """Toggle app-level thinking-token display."""
         self._completion_target().action_toggle_thinking()
+
+    def action_dequeue_messages(self) -> None:
+        """Restore queued steering/follow-up messages to the editor."""
+        self._completion_target().action_dequeue_messages()
 
     def clear_text(self) -> bool:
         """Clear the prompt text and pending paste state; return whether text was cleared."""
@@ -864,6 +884,10 @@ class PromptInput(TextArea):
             event.stop()
             event.prevent_default()
             await self._completion_target().action_submit_follow_up()
+        elif event.key == keybindings.dequeue_messages:
+            event.stop()
+            event.prevent_default()
+            self._completion_target().action_dequeue_messages()
         elif event.key == "enter":
             event.stop()
             event.prevent_default()
@@ -3783,7 +3807,98 @@ class OAuthLoginScreen(ModalScreen[OAuthCredential | _LoginFlowAction | None]):
 #: here to the pre-dispatch interceptor rather than a registerShortcut API.
 RESERVED_EXTENSION_INTERCEPTOR_KEYS: frozenset[str] = frozenset({"ctrl+c", "ctrl+d"})
 QUIT_DRAIN_TIMEOUT_SECONDS = 2.0
-COPY_NOTIFICATION_TIMEOUT_SECONDS = 1.0
+#: How long the Esc steering handoff waits for the cancelled session to settle
+#: (after the old worker drained) before falling back to a plain cancel.
+STEERING_HANDOFF_SETTLE_TIMEOUT_SECONDS = 0.25
+STEERING_HANDOFF_POLL_INTERVAL_SECONDS = 0.01
+COPY_NOTIFICATION_TIMEOUT_SECONDS = 0.8
+RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS = 0.3
+RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS = 0.3
+
+
+def _normalize_paste_text(text: str) -> str:
+    """Normalize line endings when comparing clipboard and terminal paste text."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _monotonic_time() -> float:
+    """Return monotonic seconds (isolated wrapper so tests can stub without freezing asyncio)."""
+    return time.monotonic()
+
+
+class _PasteGuard:
+    """Deduplicate app-synthesized right-click pastes against terminal-native pastes.
+
+    Some terminals paste the clipboard themselves on right-click while also
+    reporting the mouse event, so the app's own right-click paste could insert
+    the same text twice. Whichever paste arrives first wins; an identical paste
+    from the other source within :data:`RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS`
+    is dropped. Known trade-off: deliberately pasting the same text twice via
+    both sources inside that window also collapses to one paste.
+    """
+
+    def __init__(self) -> None:
+        #: Paste events the app posted itself; they must not be re-routed or deduped.
+        self.synthetic: WeakSet[events.Paste] = WeakSet()
+        #: Terminal pastes that arrived with no writable input focused and
+        #: should be re-routed by ``on_paste``.
+        self.pending_fallback: WeakSet[events.Paste] = WeakSet()
+        self._last_action_at: float | None = None
+        self._last_synthetic: tuple[float, str] | None = None
+        self._last_terminal: tuple[float, str] | None = None
+
+    def mark_action(self, now: float) -> None:
+        """Record a right-click copy/paste action for debouncing."""
+        self._last_action_at = now
+
+    def is_debounced(self, now: float) -> bool:
+        """Return whether a right-click paste follows the previous action too closely."""
+        return (
+            self._last_action_at is not None
+            and now - self._last_action_at < RIGHT_CLICK_PASTE_DEBOUNCE_SECONDS
+        )
+
+    def post_synthetic(self, event: events.Paste, now: float) -> None:
+        """Register an app-synthesized right-click paste about to be posted."""
+        self.synthetic.add(event)
+        self._last_synthetic = (now, _normalize_paste_text(event.text))
+        self._last_action_at = now
+
+    def record_terminal(self, text: str, now: float) -> None:
+        """Remember a terminal-native paste that will reach a writable input."""
+        self._last_terminal = (now, _normalize_paste_text(text))
+
+    def consume_duplicate_of_synthetic(self, text: str, now: float) -> bool:
+        """Return True (once) when a terminal paste repeats the last synthetic paste."""
+        if _matches_recent_paste(self._last_synthetic, text, now):
+            self._last_synthetic = None
+            return True
+        return False
+
+    def consume_duplicate_of_terminal(self, text: str, now: float) -> bool:
+        """Return True (once) when a right-click paste repeats the last terminal paste."""
+        if _matches_recent_paste(self._last_terminal, text, now):
+            self._last_terminal = None
+            self._last_action_at = now
+            return True
+        return False
+
+    def clear(self) -> None:
+        """Drop all tracked events and timestamps."""
+        self.synthetic.clear()
+        self.pending_fallback.clear()
+        self._last_action_at = None
+        self._last_synthetic = None
+        self._last_terminal = None
+
+
+def _matches_recent_paste(recorded: tuple[float, str] | None, text: str, now: float) -> bool:
+    """Return whether ``text`` equals a paste recorded within the dedupe window."""
+    return (
+        recorded is not None
+        and now - recorded[0] <= RIGHT_CLICK_TERMINAL_PASTE_DEDUPE_SECONDS
+        and recorded[1] == _normalize_paste_text(text)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3793,6 +3908,7 @@ class _RightClickSnapshot:
     selected_text: str | None
     selection_widget: TextArea | Input | None
     focused_input: TextArea | Input | None
+    clicked_widget: Widget | None = None
 
 
 def _collect_garbage_while_idle() -> None:
@@ -4744,8 +4860,10 @@ class TauTuiApp(App[None]):
         self._active_notification_keys: set[tuple[str, str]] = set()
         self._focused_input: TextArea | Input | None = None
         self._right_click_snapshot: _RightClickSnapshot | None = None
+        self._paste_guard = _PasteGuard()
         self._quitting = False
         self._quit_task: asyncio.Task[None] | None = None
+        self._steering_handoff_task: asyncio.Task[None] | None = None
         self._terminal_session_title: str | None = None
         self._sync_session_title()
 
@@ -4758,9 +4876,29 @@ class TauTuiApp(App[None]):
         self._terminal_session_title = getattr(self.session, "session_title", None)
         self._sync_terminal_title()
 
+    def _is_steering_handoff_active(self) -> bool:
+        """Return whether an interrupt-and-steer handoff is waiting to start."""
+        return self._steering_handoff_task is not None and not self._steering_handoff_task.done()
+
+    def _cancel_steering_handoff(self) -> bool:
+        """Cancel any in-flight interrupt-and-steer handoff task."""
+        task = self._steering_handoff_task
+        if task is None:
+            return False
+        self._steering_handoff_task = None
+        if not task.done():
+            task.cancel()
+            return True
+        return False
+
+    def _is_prompt_worker_active(self) -> bool:
+        """Return whether the prompt worker exists and has neither finished nor been cancelled."""
+        worker = self._prompt_worker
+        return worker is not None and not worker.is_finished and not worker.is_cancelled
+
     def _is_working(self) -> bool:
         """Return whether the app should show working affordances (agent turn or compaction)."""
-        return self.state.running or self._compacting
+        return self.state.running or self._compacting or self._is_steering_handoff_active()
 
     def _sync_terminal_title(self) -> None:
         """Reflect the active session name and running state in the terminal tab title."""
@@ -4980,10 +5118,25 @@ class TauTuiApp(App[None]):
         :data:`RESERVED_EXTENSION_INTERCEPTOR_KEYS` are skipped entirely, so
         they always reach normal dispatch even behind a misbehaving interceptor.
         """
-        if isinstance(event, events.MouseDown) and not event.is_forwarded:
-            self._right_click_snapshot = (
-                self._capture_right_click_snapshot() if event.button == 3 else None
-            )
+        if isinstance(event, events.MouseDown) and not event.is_forwarded and event.button != 3:
+            self._right_click_snapshot = None
+        if (
+            isinstance(event, (events.MouseDown, events.MouseUp))
+            and not event.is_forwarded
+            and event.button == 3
+        ):
+            self._intercept_right_click(event)
+            event.stop()
+            event.prevent_default()
+            return
+        if (
+            isinstance(event, events.Paste)
+            and not event.is_forwarded
+            and self._is_duplicate_terminal_paste(event)
+        ):
+            event.stop()
+            event.prevent_default()
+            return
         if (
             isinstance(event, events.Key)
             and not event.is_forwarded
@@ -4997,8 +5150,48 @@ class TauTuiApp(App[None]):
             return
         await super().on_event(event)
 
+    def _intercept_right_click(self, event: events.MouseDown | events.MouseUp) -> None:
+        """Own right-button presses before Textual's default mouse dispatch.
+
+        Right-click is reserved for copy/paste, so the press never reaches
+        widgets. Because ``App.on_event`` is bypassed, mirror the bookkeeping it
+        would perform (app focus and pointer position) before handling it. The
+        snapshot is taken at MouseDown because MouseUp-driven selection updates
+        would otherwise clear the selection before it can be copied.
+        """
+        if isinstance(event, events.MouseDown) and not self.app_focus:
+            self.app_focus = True
+        self.mouse_position = Offset(event.x, event.y)
+        self.mouse_position_high_resolution = (event.screen_x, event.screen_y)
+        clicked_widget = self._widget_at_mouse_event(event)
+        if isinstance(event, events.MouseDown):
+            self._right_click_snapshot = self._capture_right_click_snapshot(
+                clicked_widget=clicked_widget
+            )
+        else:
+            self._handle_right_click(event, clicked_widget=clicked_widget)
+
+    def _is_duplicate_terminal_paste(self, event: events.Paste) -> bool:
+        """Track a terminal-native paste; return True when it duplicates a right-click paste."""
+        guard = self._paste_guard
+        if event in guard.synthetic:
+            return False
+        now = _monotonic_time()
+        if guard.consume_duplicate_of_synthetic(event.text, now):
+            return True
+        if _is_writable_input(self.focused):
+            guard.record_terminal(event.text, now)
+        elif (
+            not isinstance(self.focused, (TextArea, Input))
+            and self._resolve_right_click_paste_target(None) is not None
+        ):
+            guard.record_terminal(event.text, now)
+            guard.pending_fallback.add(event)
+        return False
+
     def on_unmount(self) -> None:
         """Stop activity animations and drop extension widgets on teardown."""
+        self._cancel_steering_handoff()
         if self._quit_task is not None and not self._quit_task.done():
             self._quit_task.cancel()
             self._quit_task = None
@@ -5007,6 +5200,7 @@ class TauTuiApp(App[None]):
             self._activity_timer = None
         self._terminal_title.restore()
         self._clear_extension_components()
+        self._paste_guard.clear()
         gc.unfreeze()
 
     def on_app_blur(self) -> None:
@@ -5018,25 +5212,41 @@ class TauTuiApp(App[None]):
         self._app_has_focus = True
 
     def on_paste(self, event: events.Paste) -> None:
-        """Route pastes that arrive while no widget holds keyboard focus.
+        """Route pastes that arrive while no writable input holds keyboard focus.
 
         Textual clears widget focus whenever the terminal reports lost focus
-        (``CSI ? 1004 h``), and pastes are dropped when nothing is focused. OS
-        drag-and-drop from sources that never hand focus back to the terminal --
-        notably the macOS Dock -- delivers the dropped paths in exactly that
-        state, so the paste bubbles up here instead of reaching the prompt.
-        Clipboard pastes always require terminal focus, so this only reroutes
-        drops that would otherwise be silently discarded.
+        (``CSI ? 1004 h``), and pastes are dropped when nothing is focused or
+        when a non-input widget (such as the transcript or sidebar) holds focus.
+        OS drag-and-drop from sources that never hand focus back to the terminal
+        -- notably the macOS Dock -- and terminal right-click/paste events
+        while another pane is focused bubble up here, so reroute them to the
+        active writable input instead of silently discarding them.
         """
-        if self.focused is not None:
+        guard = self._paste_guard
+        if event in guard.synthetic:
             return
-        try:
-            prompt = self.screen.query_one("#prompt", PromptInput)
-        except NoMatches:
-            # A modal screen owns the input; leave its own handling alone.
+        is_fallback = event in guard.pending_fallback
+        if is_fallback:
+            guard.pending_fallback.discard(event)
+        elif isinstance(self.focused, (TextArea, Input)):
+            # Writable inputs already handled Paste in _on_paste (TextArea._on_paste
+            # does not stop bubbling); read-only/disabled inputs refuse pastes.
+            return
+        target = self._resolve_right_click_paste_target(None)
+        if target is None:
             return
         event.stop()
-        prompt.insert_pasted_text(event.text)
+        if isinstance(target, PromptInput):
+            if self.focused is not None and self.focused is not target:
+                self.screen.set_focus(target, scroll_visible=False)
+            target.insert_pasted_text(event.text)
+            return
+        if self.focused is not target:
+            self.screen.set_focus(target, scroll_visible=False)
+        if self.focused is target:
+            paste_event = events.Paste(event.text)
+            guard.synthetic.add(paste_event)
+            self.post_message(paste_event)
 
     def on_resize(self, event: Resize) -> None:
         """Update responsive chrome when the terminal changes size."""
@@ -5085,15 +5295,31 @@ class TauTuiApp(App[None]):
         if event.widget is self._focused_input:
             self._focused_input = None
 
+    def _widget_at_mouse_event(self, event: events.MouseEvent) -> Widget | None:
+        """Resolve the widget under an unforwarded mouse event."""
+        if not self.screen_stack:
+            return None
+        try:
+            widget, _ = self.get_widget_at(*event.screen_offset)
+        except NoWidget:
+            return None
+        return widget
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         """Capture right-click selection/focus state even when App.on_event is bypassed."""
         if event.button == 3:
             if self._right_click_snapshot is None:
-                self._right_click_snapshot = self._capture_right_click_snapshot()
+                self._right_click_snapshot = self._capture_right_click_snapshot(
+                    clicked_widget=event.widget
+                )
         else:
             self._right_click_snapshot = None
 
-    def _capture_right_click_snapshot(self) -> _RightClickSnapshot:
+    def _capture_right_click_snapshot(
+        self,
+        *,
+        clicked_widget: Widget | None = None,
+    ) -> _RightClickSnapshot:
         """Snapshot active selection and blinking input before MouseUp clears them."""
         focused = self.focused
         focused_input: TextArea | Input | None = None
@@ -5124,12 +5350,13 @@ class TauTuiApp(App[None]):
             selected_text=selected_text,
             selection_widget=selection_widget,
             focused_input=focused_input,
+            clicked_widget=clicked_widget,
         )
 
     def on_click(self, event: events.Click) -> None:
         """Handle right-click copy/paste; on left click return focus to prompt."""
         if event.button == 3:
-            self._handle_right_click(event)
+            self._handle_right_click(event, clicked_widget=event.widget)
             return
         if event.button != 1:
             return
@@ -5163,12 +5390,21 @@ class TauTuiApp(App[None]):
             return cast(TextArea | Input, candidates[0])
         return None
 
-    def _handle_right_click(self, event: events.Click) -> None:
+    def _handle_right_click(
+        self,
+        event: events.Click | events.MouseUp,
+        *,
+        clicked_widget: Widget | None = None,
+    ) -> None:
         """Copy selected text on right-click, or paste when no text is selected."""
         snapshot = self._right_click_snapshot
         self._right_click_snapshot = None
 
-        if snapshot is not None and snapshot.selected_text:
+        if snapshot is None:
+            event.stop()
+            return
+
+        if snapshot.selected_text:
             event.stop()
             self.copy_to_clipboard(snapshot.selected_text)
             if isinstance(snapshot.selection_widget, TextArea):
@@ -5187,16 +5423,23 @@ class TauTuiApp(App[None]):
                 and self.focused is not snapshot.focused_input
             ):
                 self.screen.set_focus(snapshot.focused_input, scroll_visible=False)
+            self._paste_guard.mark_action(_monotonic_time())
             self._notify(
                 "Copied selection to clipboard.",
                 timeout=COPY_NOTIFICATION_TIMEOUT_SECONDS,
             )
             return
 
-        target = self._resolve_right_click_paste_target(event.widget)
+        effective_clicked = (
+            clicked_widget if clicked_widget is not None else snapshot.clicked_widget
+        )
+        target = self._resolve_right_click_paste_target(effective_clicked)
         if target is None:
             return
         event.stop()
+        guard = self._paste_guard
+        if guard.is_debounced(_monotonic_time()):
+            return
         if self.focused is not target:
             self.screen.set_focus(target, scroll_visible=False)
         if self.focused is not target:
@@ -5204,9 +5447,15 @@ class TauTuiApp(App[None]):
         text = self.read_clipboard()
         if not text:
             return
+        # Re-read the clock: reading the OS clipboard can take noticeable time.
+        now = _monotonic_time()
+        if guard.consume_duplicate_of_terminal(text, now):
+            return
         # Post to the app rather than the widget so Textual forwards Paste once
         # with is_forwarded=True instead of delivering and re-forwarding on bubble.
-        self.post_message(events.Paste(text))
+        paste_event = events.Paste(text)
+        guard.post_synthetic(paste_event, now)
+        self.post_message(paste_event)
 
     @on(events.TextSelected)
     async def on_text_selected(self) -> None:
@@ -5487,13 +5736,12 @@ class TauTuiApp(App[None]):
     def _is_agent_or_queue_active(self) -> bool:
         """Return whether compaction would race an active or queued agent turn."""
         self._sync_queue_state()
-        worker = self._prompt_worker
-        is_worker_active = worker is not None and not worker.is_finished and not worker.is_cancelled
         is_session_running = bool(getattr(self.session, "is_running", False))
         return (
             self.state.running
             or is_session_running
-            or is_worker_active
+            or self._is_prompt_worker_active()
+            or self._is_steering_handoff_active()
             or self.state.queued_message_count > 0
         )
 
@@ -6485,12 +6733,41 @@ class TauTuiApp(App[None]):
         on_started: asyncio.Event | None = None,
     ) -> None:
         """Run one prompt and stream session events into the TUI state."""
+        await self._consume_session_events(
+            self.session.prompt(
+                text,
+                source=source,
+                custom_type=custom_type,
+                details=details,
+            ),
+            run_id=run_id,
+            restore_text_on_pending_selection=text,
+            on_started=on_started,
+        )
+
+    async def _run_continue(self, run_id: int) -> None:
+        """Continue the session (e.g. after interrupting for queued steering)."""
+        continue_fn = getattr(self.session, "continue_", None)
+        if not callable(continue_fn):
+            return
+        await self._consume_session_events(
+            continue_fn(),
+            run_id=run_id,
+        )
+
+    async def _consume_session_events(
+        self,
+        event_stream: AsyncIterator[CodingSessionEvent],
+        *,
+        run_id: int | None = None,
+        restore_text_on_pending_selection: str | None = None,
+        on_started: asyncio.Event | None = None,
+    ) -> None:
+        """Consume one session event stream into TUI state and transcript."""
         active_run_id = self._prompt_run_id if run_id is None else run_id
         run_started = False
         try:
-            async for event in self.session.prompt(
-                text, source=source, custom_type=custom_type, details=details
-            ):
+            async for event in event_stream:
                 if not run_started:
                     # The session is running from the first event on; release
                     # submitters waiting for the reserved prompt to start.
@@ -6532,11 +6809,13 @@ class TauTuiApp(App[None]):
         except Exception as exc:  # noqa: BLE001 - surface unexpected worker errors in the TUI
             if active_run_id != self._prompt_run_id:
                 return
-            if getattr(self.session, "has_pending_selection", False):
+            if restore_text_on_pending_selection is not None and getattr(
+                self.session, "has_pending_selection", False
+            ):
                 prompt = self.query_one("#prompt", PromptInput)
                 if not prompt.text:
-                    prompt.text = text
-                    prompt.move_cursor(_text_end_location(text))
+                    prompt.text = restore_text_on_pending_selection
+                    prompt.move_cursor(_text_end_location(restore_text_on_pending_selection))
                     prompt.focus()
             message = _format_prompt_error(exc, self.session)
             self.state.error = message
@@ -6592,6 +6871,7 @@ class TauTuiApp(App[None]):
             if isinstance(event.message, (UserMessage, CustomMessage)):
                 await self._append_confirmed_user_message(event.message)
                 self._sync_session_title()
+                self._refresh_chrome()
                 return
             if isinstance(event.message, AssistantMessage):
                 if event.message.stop_reason in {"error", "aborted"}:
@@ -6721,8 +7001,13 @@ class TauTuiApp(App[None]):
                 active_workers.append(worker)
 
         is_session_running = bool(getattr(self.session, "is_running", False))
+        handoff_cancelled = self._cancel_steering_handoff()
         has_active_work = (
-            bool(active_workers) or self.state.running or self._compacting or is_session_running
+            bool(active_workers)
+            or self.state.running
+            or self._compacting
+            or is_session_running
+            or handoff_cancelled
         )
         self._quitting = True
 
@@ -6774,10 +7059,152 @@ class TauTuiApp(App[None]):
             self.exit()
 
     def action_cancel(self) -> None:
-        """Cancel the active compaction or agent turn."""
+        """Send queued steering now, or cancel the active compaction / agent turn."""
         if self._cancel_active_compaction(notify=True):
             return
-        self._cancel_active_prompt(notify=True)
+        if self._cancel_steering_handoff():
+            self._restore_queued_messages_to_editor(abort=True, notify=True)
+            return
+        is_session_running = bool(getattr(self.session, "is_running", False))
+        if not (self.state.running or is_session_running or self._is_prompt_worker_active()):
+            return
+
+        self._sync_queue_state()
+        if self.state.queued_steering and callable(getattr(self.session, "continue_", None)):
+            self._steering_handoff_task = asyncio.create_task(
+                self._interrupt_and_send_steering(self._prompt_worker),
+                name="tau-tui-interrupt-and-steer",
+            )
+            return
+        self._restore_queued_messages_to_editor(abort=True, notify=True)
+
+    async def _interrupt_and_send_steering(self, old_worker: Worker[None] | None) -> None:
+        """Abort the active turn, drain cleanup, and immediately send queued steering."""
+        self._prompt_run_id += 1
+        handoff_run_id = self._prompt_run_id
+        cancel = getattr(self.session, "cancel", None)
+        if callable(cancel):
+            cancel()
+        if old_worker is not None and not old_worker.is_cancelled:
+            old_worker.cancel()
+        if self._prompt_worker is old_worker:
+            self._prompt_worker = None
+        self._refresh_chrome_if_mounted()
+
+        try:
+            old_task = getattr(old_worker, "_task", None) if old_worker is not None else None
+            if isinstance(old_task, asyncio.Task) and not old_task.done():
+                await asyncio.wait((old_task,), timeout=QUIT_DRAIN_TIMEOUT_SECONDS)
+
+            if self._exit or self._quitting or self._prompt_run_id != handoff_run_id:
+                return
+
+            # Use time.monotonic() directly (not _monotonic_time) so tests that
+            # stub the right-click clock cannot stall this polling loop.
+            deadline = time.monotonic() + STEERING_HANDOFF_SETTLE_TIMEOUT_SECONDS
+            while bool(getattr(self.session, "is_running", False)):
+                await asyncio.sleep(STEERING_HANDOFF_POLL_INTERVAL_SECONDS)
+                if self._exit or self._quitting or self._prompt_run_id != handoff_run_id:
+                    return
+                if time.monotonic() >= deadline:
+                    # The session did not settle, so continue_() would be rejected.
+                    # Fall back to the regular Esc cancel path; detach first so it
+                    # does not cancel this (still running) handoff task.
+                    if self._steering_handoff_task is asyncio.current_task():
+                        self._steering_handoff_task = None
+                    self._restore_queued_messages_to_editor(abort=True, notify=True)
+                    return
+
+            if self.screen_stack:
+                with suppress(NoMatches):
+                    transcript = self.query_one("#transcript", TranscriptView)
+                    await transcript.finish_thinking_message()
+                    await transcript.finish_assistant_message()
+            self.state.assistant_buffer = ""
+
+            self._sync_queue_state()
+            if not self.state.queued_steering:
+                self.state.running = False
+                self._sync_text_selection_state()
+                self._refresh()
+                return
+
+            self.state.running = True
+            self._refresh_chrome_if_mounted()
+            self._notify("Interrupted current turn; sending steering message.")
+            self._prompt_worker = self.run_worker(
+                self._run_continue(handoff_run_id),
+                exclusive=True,
+            )
+        except asyncio.CancelledError:
+            # A second Esc, quit, or unmount cancelled the handoff; whoever
+            # cancelled it owns the follow-up cleanup, so end quietly.
+            return
+        finally:
+            if self._steering_handoff_task is asyncio.current_task():
+                self._steering_handoff_task = None
+
+    def _clear_queued_messages_texts(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Clear and return queued steering and follow-up texts in FIFO order."""
+        clear = getattr(self.session, "clear_queued_messages", None)
+        if callable(clear):
+            cleared = clear()
+            steering = tuple(
+                item if isinstance(item, str) else getattr(item, "text", str(item))
+                for item in getattr(cleared, "steering", ())
+            )
+            follow_up = tuple(
+                item if isinstance(item, str) else getattr(item, "text", str(item))
+                for item in getattr(cleared, "follow_up", ())
+            )
+            return steering, follow_up
+
+        steering_list: list[str] = []
+        pop_steering = getattr(self.session, "pop_latest_steering_message", None)
+        if callable(pop_steering):
+            while isinstance((message := pop_steering()), str) and message:
+                steering_list.append(message)
+        steering_list.reverse()
+
+        follow_up_list: list[str] = []
+        pop_follow_up = getattr(self.session, "pop_latest_follow_up_message", None)
+        if callable(pop_follow_up):
+            while isinstance((message := pop_follow_up()), str) and message:
+                follow_up_list.append(message)
+        follow_up_list.reverse()
+        return tuple(steering_list), tuple(follow_up_list)
+
+    def _restore_queued_messages_to_editor(
+        self,
+        *,
+        abort: bool,
+        notify: bool = True,
+    ) -> int:
+        """Clear queued messages and restore them into the prompt editor."""
+        steering_texts, follow_up_texts = self._clear_queued_messages_texts()
+        restored = [text for text in (*steering_texts, *follow_up_texts) if text]
+        if restored and self.screen_stack:
+            with suppress(NoMatches):
+                prompt = self.query_one("#prompt", PromptInput)
+                joined = "\n\n".join(restored)
+                existing = prompt.text
+                combined = f"{joined}\n\n{existing}" if existing.strip() else joined
+                prompt.text = combined
+                prompt.move_cursor(_text_end_location(combined))
+                self._completion_state = self._build_completion_state(prompt.text)
+        self._sync_queue_state()
+        if abort:
+            self._cancel_active_prompt(notify=notify)
+        else:
+            self._refresh_chrome_if_mounted()
+            if notify and restored:
+                noun = "message" if len(restored) == 1 else "messages"
+                self._notify(f"Restored {len(restored)} queued {noun} to editor.")
+        return len(restored)
+
+    def action_dequeue_messages(self) -> int:
+        """Restore all queued messages to the editor without cancelling the active run."""
+        return self._restore_queued_messages_to_editor(abort=False, notify=True)
 
     def _cancel_active_compaction(self, *, notify: bool) -> bool:
         """Cancel the active manual compaction worker and restore visible session state."""
@@ -6799,10 +7226,15 @@ class TauTuiApp(App[None]):
     def _cancel_active_prompt(self, *, notify: bool, interrupt: bool = False) -> None:
         """Cancel the active prompt worker and ignore any late events from it."""
         del interrupt
+        handoff_cancelled = self._cancel_steering_handoff()
         worker = self._prompt_worker
-        is_worker_active = worker is not None and not worker.is_cancelled
         is_session_running = bool(getattr(self.session, "is_running", False))
-        if not (self.state.running or is_session_running or is_worker_active):
+        if not (
+            self.state.running
+            or is_session_running
+            or self._is_prompt_worker_active()
+            or handoff_cancelled
+        ):
             return
 
         self._prompt_run_id += 1
@@ -6956,7 +7388,8 @@ class TauTuiApp(App[None]):
 
     def action_edit_queued_message(self) -> bool:
         """Move the latest queued message back into the prompt for editing."""
-        if not self.state.running:
+        self._sync_queue_state()
+        if not self.state.running and self.state.queued_message_count == 0:
             return False
         prompt = self.query_one("#prompt", PromptInput)
         if prompt.text.strip():
@@ -8220,7 +8653,10 @@ class TauTuiApp(App[None]):
     def _refresh_footer_bindings(self) -> None:
         prompt = self.query_one("#prompt", PromptInput)
         prompt.set_footer_mode(
-            _prompt_footer_mode(self._completion_state, working=self._is_working())
+            _prompt_footer_mode(self._completion_state, working=self._is_working()),
+            has_steering=bool(
+                self.state.queued_steering and not self._is_steering_handoff_active()
+            ),
         )
 
     def _sync_prompt_shell_mode(self, text: str) -> None:
@@ -8813,6 +9249,13 @@ def _app_bindings(keybindings: TuiKeybindings) -> list[Binding]:
             priority=True,
         ),
         Binding(
+            keybindings.dequeue_messages,
+            "dequeue_messages",
+            "Dequeue",
+            show=False,
+            priority=True,
+        ),
+        Binding(
             keybindings.completion_next,
             "completion_next",
             "Next completion",
@@ -8835,6 +9278,7 @@ def _prompt_bindings(
     keybindings: TuiKeybindings,
     *,
     mode: Literal["normal", "completion", "file_completion", "running"],
+    has_steering: bool = False,
 ) -> list[Binding]:
     if mode in {"completion", "file_completion"}:
         bindings = [
@@ -8865,10 +9309,11 @@ def _prompt_bindings(
             bindings.insert(1, Binding("enter", "submit_prompt", "Submit raw", priority=True))
         return bindings + _hidden_prompt_bindings(keybindings, visible_bindings=bindings)
     if mode == "running":
+        cancel_label = "Send steering" if has_steering else "Cancel"
         bindings = [
             Binding("enter", "submit_prompt", "Steer", priority=True),
             Binding(keybindings.queue_follow_up, "submit_follow_up", "Follow-up", priority=True),
-            Binding(keybindings.cancel, "cancel", "Cancel", priority=True),
+            Binding(keybindings.cancel, "cancel", cancel_label, priority=True),
             Binding(
                 keybindings.toggle_thinking,
                 "toggle_thinking",
@@ -8923,6 +9368,7 @@ def _hidden_prompt_bindings(
         (keybindings.command_palette, "open_command_palette"),
         (keybindings.session_picker, "open_session_picker"),
         (keybindings.queue_follow_up, "submit_follow_up"),
+        (keybindings.dequeue_messages, "dequeue_messages"),
         (keybindings.insert_newline, "insert_newline"),
         (keybindings.thinking_cycle, "cycle_thinking"),
         (keybindings.model_cycle, "cycle_model"),
