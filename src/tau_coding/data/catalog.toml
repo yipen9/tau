@@ -6756,6 +6756,44 @@ input = ["text", "image"]
 input = ["text", "image"]
 
 [[providers]]
+name = "volcengine-ark"
+display_name = "Volcengine Ark (Coding)"
+kind = "openai-compatible"
+base_url = "https://ark.cn-beijing.volces.com/api/coding/v3"
+api_key_env = "ARK_API_KEY"
+credential_name = "volcengine-ark"
+models = ["GLM-5.4", "kimi-k3.1-pro", "deepseek-v4.1-flash", "glm-5.3-flash"]
+default_model = "GLM-5.4"
+docs_url = "https://www.volcengine.com/docs/82379"
+api = "openai-completions"
+
+[providers.context_windows]
+"GLM-5.4" = 1048576
+"kimi-k3.1-pro" = 1048576
+"deepseek-v4.1-flash" = 1048576
+"glm-5.3-flash" = 1048576
+
+[providers.model_metadata."GLM-5.4"]
+name = "GLM-5.4"
+input = ["text"]
+context_window = 1048576
+
+[providers.model_metadata."kimi-k3.1-pro"]
+name = "Kimi K3.1 Pro"
+input = ["text"]
+context_window = 1048576
+
+[providers.model_metadata."deepseek-v4.1-flash"]
+name = "DeepSeek V4.1 Flash"
+input = ["text"]
+context_window = 1048576
+
+[providers.model_metadata."glm-5.3-flash"]
+name = "GLM-5.3 Flash"
+input = ["text"]
+context_window = 1048576
+
+[[providers]]
 name = "github-copilot"
 display_name = "GitHub Copilot"
 kind = "openai-compatible"

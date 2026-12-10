@@ -41,6 +41,11 @@ from tau_ai import (
     ToolCallEndEvent,
     openai_compatible_config_from_env,
 )
+from tau_ai._provider_events import ProviderRetryEvent
+from tau_ai.retry import (
+    provider_transport_error_message,
+    transport_error_retry_reason,
+)
 
 
 async def _collect(stream: AsyncIterator[object]) -> list[object]:
@@ -4134,3 +4139,135 @@ async def test_github_copilot_anthropic_sends_vision_header() -> None:
         )
 
     assert requests[0].headers["Copilot-Vision-Request"] == "true"
+
+
+def test_provider_transport_error_formatting_handles_empty_exception_messages() -> None:
+    read_timeout = httpx.ReadTimeout("")
+    protocol_error = httpx.RemoteProtocolError("")
+    connect_error = httpx.ConnectError("All connection attempts failed")
+
+    assert (
+        provider_transport_error_message(
+            read_timeout, provider_name="dmall-router", timeout_seconds=60.0
+        )
+        == "dmall-router request timed out after 60s (ReadTimeout)"
+    )
+    assert (
+        provider_transport_error_message(
+            protocol_error, provider_name="dmall-router", timeout_seconds=60.0
+        )
+        == "dmall-router request failed (RemoteProtocolError)"
+    )
+    assert (
+        provider_transport_error_message(
+            connect_error, provider_name="dmall-router", timeout_seconds=60.0
+        )
+        == "All connection attempts failed"
+    )
+    assert (
+        transport_error_retry_reason(read_timeout, timeout_seconds=60.0)
+        == "timeout (ReadTimeout, 60s)"
+    )
+    assert transport_error_retry_reason(protocol_error, timeout_seconds=60.0) == "network error"
+    assert transport_error_retry_reason(connect_error, timeout_seconds=60.0) == "network error"
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_provider_formats_empty_read_timeout_and_retry_reason() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ReadTimeout("", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            OpenAICompatibleConfig(
+                api_key="test-key",
+                base_url="https://router.example/v1",
+                provider_name="dmall-router",
+                timeout_seconds=60.0,
+                max_retries=2,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        raw_events = await _collect(
+            provider._stream_provider_events(
+                model="glm-5.3-jd-joy",
+                system="You are Tau.",
+                messages=[UserMessage(content="hello")],
+                tools=[],
+            )
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="glm-5.3-jd-joy",
+                system="You are Tau.",
+                messages=[UserMessage(content="hello")],
+                tools=[],
+            )
+        )
+
+    assert len(requests) == 6
+    retry_events = [event for event in raw_events if isinstance(event, ProviderRetryEvent)]
+    assert len(retry_events) == 2
+    assert "timeout (ReadTimeout, 60s)" in retry_events[0].message
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == (
+        "dmall-router request timed out after 60s (ReadTimeout)"
+    )
+    assert events[-1].error.diagnostics is not None
+    assert events[-1].error.diagnostics[0].details == {
+        "attempts": 3,
+        "error_type": "ReadTimeout",
+    }
+
+
+@pytest.mark.anyio
+async def test_anthropic_provider_formats_empty_read_timeout_and_retry_reason() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ReadTimeout("", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = AnthropicProvider(
+            AnthropicConfig(
+                api_key="test-key",
+                base_url="https://api.anthropic.test/v1",
+                timeout_seconds=60.0,
+                max_retries=2,
+                max_retry_delay_seconds=0,
+            ),
+            client=client,
+        )
+        raw_events = await _collect(
+            provider._stream_provider_events(
+                model="claude-test",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+        events = await _collect(
+            provider.stream_response(
+                model="claude-test",
+                system="You are Tau.",
+                messages=[UserMessage(content="Say ok")],
+                tools=[],
+            )
+        )
+
+    assert len(requests) == 6
+    retry_events = [event for event in raw_events if isinstance(event, ProviderRetryEvent)]
+    assert len(retry_events) == 2
+    assert "timeout (ReadTimeout, 60s)" in retry_events[0].message
+    assert isinstance(events[-1], AssistantErrorEvent)
+    assert events[-1].error.error_message == "Anthropic request timed out after 60s (ReadTimeout)"
+    assert events[-1].error.diagnostics is not None
+    assert events[-1].error.diagnostics[0].details == {
+        "attempts": 3,
+        "error_type": "ReadTimeout",
+    }

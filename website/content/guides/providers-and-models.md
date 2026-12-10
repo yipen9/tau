@@ -25,13 +25,14 @@ tau
 /login github-copilot # authenticate GitHub Copilot with a device code
 /login opencode-go  # save an OpenCode Go API key
 /login nvidia       # save an NVIDIA NIM API key
+/login volcengine-ark # save a Volcengine Ark (Coding) API key
 /login custom       # add an OpenAI-compatible custom provider
 ```
 
 Built-in providers include **OpenAI**, **Anthropic**, **OpenAI Codex**
 (subscription), **GitHub Copilot**, **OpenCode Go**, **OpenCode Zen**,
 **Moonshot AI (Kimi)**, **Kimi Code** (subscription), **OpenRouter**, **Hugging Face**,
-and **NVIDIA NIM**.
+**NVIDIA NIM**, and **Volcengine Ark (Coding)**.
 
 ### OAuth subscriptions
 
@@ -187,6 +188,27 @@ continue to omit it. See the [Z.AI deep-thinking
 reference](https://docs.z.ai/guides/capabilities/thinking) and [chat-completion
 schema](https://docs.z.ai/api-reference/llm/chat-completion) for the authoritative
 wire contract.
+
+### Volcengine Ark (Coding)
+
+Log in with `/login volcengine-ark` or set `ARK_API_KEY`. The provider talks to
+Volcengine Ark's OpenAI-compatible coding endpoint
+(`https://ark.cn-beijing.volces.com/api/coding/v3`) using standard
+`chat/completions` requests and a Bearer API key from the Volcengine Ark
+console. It serves the coding subscription inventory Tau ships with:
+
+| Model | Context window |
+| --- | --- |
+| `GLM-5.4` (default) | 1,048,576 tokens |
+| `kimi-k3.1-pro` | 1,048,576 tokens |
+| `deepseek-v4.1-flash` | 1,048,576 tokens |
+| `glm-5.3-flash` | 1,048,576 tokens |
+
+Tau records a 1M-token context window for all four models and text-only input;
+it sends no thinking/effort parameter, so models keep their server-side default
+reasoning behavior. Model availability and plan entitlements change over time;
+consult the [Volcengine Ark documentation](https://www.volcengine.com/docs/82379)
+for the current list.
 
 ### Hugging Face Inference Providers
 

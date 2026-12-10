@@ -173,6 +173,7 @@ def test_load_provider_settings_missing_file_uses_openai_default(tmp_path: Path)
         "xiaomi-token-plan-sgp",
         "opencode-go",
         "opencode",
+        "volcengine-ark",
         "github-copilot",
     ]
     assert settings.providers[0].default_model == DEFAULT_MODEL

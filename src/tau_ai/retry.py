@@ -21,6 +21,52 @@ RETRY_BASE_DELAY_SECONDS = 0.25
 RETRYABLE_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx.HTTPError, ssl.SSLError)
 
 
+def provider_transport_error_message(
+    exc: BaseException,
+    *,
+    provider_name: str | None = None,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Return a non-empty, human-readable error message for a transport failure."""
+    detail = str(exc).strip()
+    if detail:
+        return detail
+    error_type = type(exc).__name__
+    if isinstance(exc, httpx.TimeoutException):
+        subject = f"{provider_name} request" if provider_name else "Provider request"
+        timeout_suffix = f" after {timeout_seconds:g}s" if timeout_seconds is not None else ""
+        return f"{subject} timed out{timeout_suffix} ({error_type})"
+    if provider_name:
+        return f"{provider_name} request failed ({error_type})"
+    return error_type
+
+
+def transport_error_retry_reason(
+    exc: BaseException,
+    *,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Return a concise retry progress reason for a transport failure."""
+    if isinstance(exc, httpx.TimeoutException):
+        error_type = type(exc).__name__
+        if timeout_seconds is not None:
+            return f"timeout ({error_type}, {timeout_seconds:g}s)"
+        return f"timeout ({error_type})"
+    return "network error"
+
+
+def provider_transport_error_data(
+    exc: BaseException,
+    *,
+    attempts: int,
+) -> dict[str, JSONValue]:
+    """Build diagnostic metadata for a terminal transport error event."""
+    return {
+        "attempts": attempts,
+        "error_type": type(exc).__name__,
+    }
+
+
 def retry_delay_seconds(attempt: int, *, max_delay_seconds: float) -> float:
     """Return an exponential retry delay capped by provider config."""
     if max_delay_seconds <= 0:

@@ -3,6 +3,7 @@
 [anthropic.md](anthropic.md) 用示意数据讲解了协议。本文换成 **真实抓包**：用火山方舟（Ark）提供的 Anthropic 兼容接口，让 `glm-5.3-flash` 读取一张本地 PNG 并描述内容。下面逐步展示从第一个字节到循环结束的全部协议交互，并解释每一步。
 
 - 逐行未删减的原始内容（两次请求体、两条完整 SSE 流）见附录：[anthropic-image-trace-raw.md](anthropic-image-trace-raw.md)
+- 同一套请求构造逻辑换用 `deepseek-v4.1-flash-economy` 的对照抓包见第 10 节，原始数据见 [anthropic-image-trace-deepseek-raw.md](anthropic-image-trace-deepseek-raw.md)。
 - 本文中的事件均摘自该附录。为了可读性，连续的同类 delta 事件做了折叠，折叠处都有说明。
 
 ---
@@ -19,7 +20,9 @@
 | 图片     | PNG，1500×664，106,160 字节                                          |
 | 抓包时间 | 2026-12-08 14:50:16 ~ 14:50:20 (GMT)                                  |
 
-**抓包方式**：脚本直接调用 Tau 自己的 `_build_messages_payload`（`src/tau_ai/anthropic.py`）构造请求体，用 Tau 的 `read` 工具（`src/tau_coding/tools.py`）在本地执行工具。所以请求体的形状、缓存断点位置、`tool_result` 的组装方式，都与 Tau 运行时完全一致。为了让抓包内容短一些，做了两处简化：
+**抓包方式**：脚本直接调用 Tau 自己的 `_build_messages_payload`（`src/tau_ai/anthropic.py`）构造请求体，用 Tau 的 `read` 工具（`src/tau_coding/tools.py`）在本地执行工具。因此请求体的形状、缓存断点位置、`tool_result` 的组装方式都与该 builder 的输出一致。
+
+需要说明的是：`_build_messages_payload` 默认 `cache_retention="short"`，所以抓包里会出现 `cache_control`；但 Tau 的 `AnthropicProvider` 对非官方 Anthropic 网关默认关闭缓存断点（`provider_config.py` 中 `supportsCacheControl` 只对官方 `api.anthropic.com` 默认为 `True`）。如果要在 Tau 里对 Ark 发 `cache_control`，需要给 provider 配置 `compat = { supportsCacheControl = true }`。为了让抓包内容短一些，做了两处简化：
 
 - system prompt 用了一句短提示，Tau 实际运行时是一段完整的编码助手提示；
 - 只注册了 `read` 一个工具，Tau 实际运行时会同时注册 `read` / `write` / `edit` / `bash`。
@@ -75,7 +78,7 @@ x-api-key: <API_KEY>
   "max_tokens": 8192,           // 输出上限（含 thinking）
   "stream": true,               // 要求 SSE 流式返回
 
-  // system 以块数组形式发送，最后一块带缓存断点（Tau 默认开启缓存）
+  // system 以块数组形式发送，最后一块带缓存断点（builder 默认带断点；Tau 连非官方网关时默认关闭，见上文）
   "system": [
     {
       "type": "text",
@@ -588,7 +591,7 @@ data: {"type":"message_stop"}
     "input_tokens": 1698,   // 比第一次多 1377：主要是图片（1500×664），加上回放的 thinking/tool_use
     "output_tokens": 708,   // 推理 + 中文回答
     "cache_creation_input_tokens": 0,
-    "cache_read_input_tokens": 0     // 前缀与第一次相同，但网关没有报告缓存命中
+    "cache_read_input_tokens": 0     // 前缀与第一次相同，但该网关/模型没有报告缓存命中（对照抓包见第 10 节）
   }
 }
 ```
@@ -620,11 +623,11 @@ Tau 组装出 `AssistantMessage(content=[ThinkingContent, TextContent])`，`fini
 | `message.id`                      | `msg_...`                | 与 `x-request-id` 相同                    | 无，只当作不透明 id                                 |
 | 返回的 `model`                    | 与请求一致               | `glm-5-3-flash`（请求是 `glm-5.3-flash`） | 不要用返回的模型名去比较请求的模型名                |
 | `tool_use.id`                     | `toolu_...`              | `call_...`                                | 无，原样回传即可                                    |
-| `message_start.usage`             | 有真实输入用量           | 全为 0                                    | 必须以 `message_delta.usage` 为准（Tau 已这样处理） |
+| `message_start.usage`             | 有真实输入用量           | `glm-5.3-flash` 全为 0；`deepseek-v4.1-flash-economy` 有真实 usage（见第 10 节） | 不能假设 `message_start` 一定有数据 |
 | `message_delta.usage`             | 通常只有 `output_tokens` | 输入、输出、缓存字段都有                  | 同上                                                |
 | thinking 默认行为                 | 依模型而定               | 不发 `thinking` 参数也会推理              | thinking 块要能正常处理和回放                       |
 | thinking 签名                     | 长串加密数据             | UUID                                      | 当作不透明值原样回传                                |
-| `cache_control`                   | 生效，并报告缓存读写用量 | 接受（没有报错），但缓存用量均为 0        | 无法从用量中确认缓存是否生效                        |
+| `cache_control`                   | 生效，并报告缓存读写用量 | `glm-5.3-flash` 接受但读/写均为 0；`deepseek-v4.1-flash-economy` 第二轮报告 `cache_read=384`（见第 10 节） | 是否生效取决于网关/模型，不能只看单个字段 |
 | `content_block_stop` 的 JSON 格式 | 紧凑格式                 | 带空格                                    | 必须真正解析 JSON，不能按字符串匹配                 |
 | delta 粒度                        | 较粗                     | 约 1 token/事件（第二次共 704 个 delta）  | 事件很多，渲染层要能承受高频更新                    |
 
@@ -650,3 +653,32 @@ while True:
 ```
 
 如果要在 Tau 中正式使用这个接口，就把 provider 配置为 Anthropic Messages 协议，`base_url` 设为 `https://ark.cn-beijing.volces.com/api/coding/v1`，并打开该模型的图片支持（`supports_images`）。否则图片会被替换成占位文字，模型将看不到图片内容。
+
+---
+
+## 10. 补充抓包：deepseek-v4.1-flash-economy（2026-12-09）
+
+为了回答“为什么有了 `cache_control`、缓存用量还是 0”，同一天用同一套 `_build_messages_payload` 逻辑，换用 Ark 的 `deepseek-v4.1-flash-economy`，读取桌面上的 `screenshot-20261209-184239.png`（1594×1126 PNG）。为了让第一轮处于冷缓存，system prompt 末尾加了“请用中文回答。”。
+
+| 项 | 值 |
+| --- | --- |
+| 接口 | `https://ark.cn-beijing.volces.com/api/coding/v1/messages` |
+| 模型 | `deepseek-v4.1-flash-economy`（响应里写成 `deepseek-v4-1-flash-economy`） |
+| 图片 | `screenshot-20261209-184239.png`，1594×1126，RGBA PNG |
+| 抓包时间 | 2026-12-09 10:51:46 ~ 10:51:49 (GMT) |
+| 结果 | 两次请求；第 1 次 `tool_use`，第 2 次 `end_turn` |
+
+关键 usage：
+
+| 请求 | input | output | cache_read | cache_write |
+| --- | --- | --- | --- | --- |
+| 第 1 次 | 462 | 59 | 0 | 0 |
+| 第 2 次 | 1147 | 756 | **384** | 0 |
+
+这说明：
+
+- 该网关/模型确实支持 `cache_control` 的复用：第 2 次请求读到了 384 tokens 的系统 + 工具前缀缓存。
+- 但第 1 次没有上报 `cache_creation_input_tokens`，所以不能只看“写入计数”判断缓存是否建立；要看后续请求的 `cache_read_input_tokens`。
+- `glm-5.3-flash` 的 `0/0` 不是 Tau 漏发字段，而是那个模型/路由没有报告缓存命中；`cache_control` 始终是请求侧字段，响应里不会出现。
+
+原始逐行数据：[anthropic-image-trace-deepseek-raw.md](anthropic-image-trace-deepseek-raw.md)。

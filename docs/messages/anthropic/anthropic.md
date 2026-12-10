@@ -8,7 +8,11 @@
 > - 示例中的 id、签名、token 数都是示意值，真实值以服务端返回为准。
 > - 示例开启了 adaptive thinking，这样能完整看到 `thinking` 块在工具循环中如何回传；不开 thinking 时，去掉相关块即可，其余流程完全相同。
 >
+> 源码解析：[anthropic-py-source-walkthrough.md](anthropic-py-source-walkthrough.md) 详细讲解 `src/tau_ai/anthropic.py` 的结构、`credential_resolver` 初始化、请求构造与 SSE 解析。
+>
 > 想看真实抓包？[anthropic-image-trace.md](anthropic-image-trace.md) 用 Ark 的 Anthropic 兼容接口和 `glm-5.3-flash`，逐步展示了一次"读取图片 → 描述内容"的完整交互；原始逐行数据见 [anthropic-image-trace-raw.md](anthropic-image-trace-raw.md)。
+>
+> 另有一次 `deepseek-v4.1-flash-economy` 的对照抓包，见 [anthropic-image-trace.md](anthropic-image-trace.md) 第 10 节，原始数据见 [anthropic-image-trace-deepseek-raw.md](anthropic-image-trace-deepseek-raw.md)。
 
 ---
 

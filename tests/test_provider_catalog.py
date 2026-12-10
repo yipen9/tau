@@ -80,6 +80,7 @@ def test_builtin_catalog_matches_expected_providers() -> None:
         "xiaomi-token-plan-sgp",
         "opencode-go",
         "opencode",
+        "volcengine-ark",
         "github-copilot",
     ]
 
@@ -140,6 +141,26 @@ def test_builtin_catalog_golden_anthropic_entry() -> None:
     assert entry.thinking_default == "medium"
     assert entry.thinking_parameter == "anthropic.thinking"
     assert entry.auth_methods == ("api_key", "oauth")
+
+
+def test_builtin_catalog_golden_volcengine_ark_entry() -> None:
+    entry = builtin_provider_entry("volcengine-ark")
+    assert entry is not None
+    assert entry.display_name == "Volcengine Ark (Coding)"
+    assert entry.kind == "openai-compatible"
+    assert entry.base_url == "https://ark.cn-beijing.volces.com/api/coding/v3"
+    assert entry.api_key_env == "ARK_API_KEY"
+    assert entry.credential_name == "volcengine-ark"
+    assert entry.models == ("GLM-5.4", "kimi-k3.1-pro", "deepseek-v4.1-flash", "glm-5.3-flash")
+    assert entry.default_model == "GLM-5.4"
+    assert entry.docs_url == "https://www.volcengine.com/docs/82379"
+    assert entry.api == "openai-completions"
+    assert entry.context_windows is not None
+    assert set(entry.context_windows) == set(entry.models)
+    assert all(window == 1_048_576 for window in entry.context_windows.values())
+    assert set(entry.model_metadata) == set(entry.models)
+    assert all(metadata.input == ("text",) for metadata in entry.model_metadata.values())
+    assert entry.auth_methods == ("api_key",)
 
 
 def test_builtin_catalog_separates_openai_api_and_codex_context_limits() -> None:

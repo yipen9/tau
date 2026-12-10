@@ -125,6 +125,9 @@ def _provider_error_details(message: AssistantMessage) -> dict[str, Any]:
         attempts = diagnostic.details.get("attempts")
         if isinstance(attempts, int) and not isinstance(attempts, bool):
             details["attempts"] = attempts
+        error_type = diagnostic.details.get("error_type")
+        if isinstance(error_type, str) and error_type:
+            details["error_type"] = error_type
         event = diagnostic.details.get("event")
         if isinstance(event, dict):
             event_details = _safe_stream_event_details(event)

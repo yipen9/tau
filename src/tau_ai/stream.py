@@ -215,7 +215,12 @@ async def canonicalize_provider_stream(
             error = partial.model_copy(deep=True)
             error.response_provider = event.response_provider or partial.response_provider
             error.stop_reason = "error"
-            error.error_message = event.message
+            error_message = event.message
+            if not error_message.strip() and isinstance(event.data, dict):
+                error_type = event.data.get("error_type")
+                if isinstance(error_type, str) and error_type:
+                    error_message = f"Provider error ({error_type})"
+            error.error_message = error_message
             error.diagnostics = [
                 AssistantMessageDiagnostic(type="provider_error", details=event.data)
             ]

@@ -42,7 +42,10 @@ from tau_ai.provider import CancellationToken
 from tau_ai.retry import (
     RETRYABLE_TRANSPORT_ERRORS,
     provider_retry_event,
+    provider_transport_error_data,
+    provider_transport_error_message,
     retry_delay_seconds,
+    transport_error_retry_reason,
     wait_for_retry,
 )
 from tau_ai.stream import canonicalize_provider_stream
@@ -180,6 +183,11 @@ class MistralConversationsProvider:
                             yield parser_event
                         return
                 except RETRYABLE_TRANSPORT_ERRORS as exc:
+                    error_message = provider_transport_error_message(
+                        exc,
+                        provider_name=self._config.provider_name,
+                        timeout_seconds=self._config.timeout_seconds,
+                    )
                     if not parser.emitted_content and self._should_retry(attempt):
                         delay = retry_delay_seconds(
                             attempt,
@@ -189,14 +197,19 @@ class MistralConversationsProvider:
                             attempt=attempt,
                             max_retries=self._config.max_retries,
                             delay_seconds=delay,
-                            reason="network error",
-                            data={"error": str(exc), "error_type": type(exc).__name__},
+                            reason=transport_error_retry_reason(
+                                exc, timeout_seconds=self._config.timeout_seconds
+                            ),
+                            data={"error": error_message, "error_type": type(exc).__name__},
                         )
                         attempt += 1
                         if not await wait_for_retry(delay, signal=signal):
                             return
                         continue
-                    yield ProviderErrorEvent(message=str(exc), data={"attempts": attempt + 1})
+                    yield ProviderErrorEvent(
+                        message=error_message,
+                        data=provider_transport_error_data(exc, attempts=attempt + 1),
+                    )
                     return
 
         return iterator()
